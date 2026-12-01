@@ -52,7 +52,9 @@ def test_max_contacts_must_be_a_positive_whole_number(tmp_path, max_contacts):
     ("eligibility:\n  global_filters:\n    - age\n", "eligibility.global_filters[1]"),
     ("eligibility:\n  global_filters:\n    - min: 16\n", "eligibility.global_filters[1].attribute"),
     ("eligibility:\n  global_filters:\n    - attribute: age\n", "eligibility.global_filters[1]"),
-], ids=["eligibility_not_mapping", "filters_not_list", "filter_not_mapping", "no_attribute", "no_condition"])
+    ("eligibility:\n  global_filters:\n    - attribute: age\n      max: null\n", "eligibility.global_filters[1].max"),
+], ids=["eligibility_not_mapping", "filters_not_list", "filter_not_mapping", "no_attribute", "no_condition",
+        "blank_bound"])
 def test_a_bad_eligibility_filter_is_a_problem(tmp_path, text, key):
     assert keys(preflight(write(tmp_path, text)).problems) == [key]
 

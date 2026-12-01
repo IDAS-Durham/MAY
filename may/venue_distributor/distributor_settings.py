@@ -127,8 +127,9 @@ def single_values(reader, key, instead):
 
 
 def _bound(rule, key):
-    """A filter's `min` or `max`: a number, or none when absent or written `null` (no bound)."""
-    return None if rule.value(key) is None else rule.number(key)
+    """A filter's `min` or `max`: a number; None when absent (no bound); a problem when left blank."""
+    value = _written_value(rule, key, instead="remove the key for no bound")
+    return value if value is None or value is FAILED else rule.number(key)
 
 
 CONDITION_KEYS = ("min", "max", "value", "values", "present")

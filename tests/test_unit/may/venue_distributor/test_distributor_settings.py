@@ -532,8 +532,19 @@ eligibility:
     )
 
 
-def test_a_filter_bound_written_null_is_no_bound(tmp_path):
-    text = "venue_type: school\neligibility:\n  global_filters:\n    - attribute: age\n      min: 18\n      max: null\n"
+@pytest.mark.parametrize("written", ["min:", "max: null", "max: ~"], ids=["blank", "null", "tilde"])
+def test_a_filter_bound_written_blank_is_one_problem_at_that_key(tmp_path, written):
+    key = written.split(":")[0]
+    text = f"venue_type: school\neligibility:\n  global_filters:\n    - attribute: age\n      {written}\n"
+    parsed, report = preflight(write(tmp_path, text))
+
+    assert parsed is None
+    assert keys(report.problems) == [f"eligibility.global_filters[1].{key}"]
+    assert "remove the key for no bound" in report.problems[0].message
+
+
+def test_an_absent_filter_bound_is_no_bound(tmp_path):
+    text = "venue_type: school\neligibility:\n  global_filters:\n    - attribute: age\n      min: 18\n"
     parsed, report = preflight(write(tmp_path, text))
 
     assert report.problems == []

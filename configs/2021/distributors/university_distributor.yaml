@@ -18,7 +18,6 @@ special_cases:
         - attribute: "age"
           type: "numerical"
           min: 18
-          max: null
 
     # Allocation rule: Assign to closest university
     allocation_rule:

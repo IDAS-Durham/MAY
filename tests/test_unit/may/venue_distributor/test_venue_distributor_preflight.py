@@ -73,8 +73,12 @@ GROUP = "eligibility:\n  priority_allocation:\n    groups:\n      - name: young\
     ("eligibility:\n  attributes:\n    - type: categorical\n      venue_column: Gender\n"
      "      matching_rules:\n        Boys: [Male]\n",
      "eligibility.attributes[1].name"),
+    ("special_cases:\n  - name: boarders\n    condition:\n      filters:\n"
+     "        - attribute: age\n          min: 18\n          max: ~\n"
+     "    allocation_rule:\n      strategy: closest\n",
+     "special_cases[1].condition.filters[1].max"),
 ], ids=["filter_type", "filter_attribute", "filter_not_mapping", "filters_not_list",
-        "group_filter_type", "rule_type", "rule_type_unset", "rule_name"])
+        "group_filter_type", "rule_type", "rule_type_unset", "rule_name", "special_case_blank_bound"])
 def test_a_bad_filter_is_named_by_position(tmp_path, text, key):
     report = preflight(write(tmp_path, VALID + text))
 
