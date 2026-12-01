@@ -10,7 +10,7 @@ from may.preflight.config_stage import ConfigError
 from may.utils import path_resolver as pr
 from may.utils.attribute_access import _compile_attribute, get_attribute
 
-from ._filtering import is_missing_value
+from ._filtering import is_missing_value, numeric_filter_value
 from .distributor_settings import normalise_match_value, parse_distributor_settings
 
 logger = logging.getLogger(__name__)
@@ -294,7 +294,7 @@ class BaseDistributor:
         """Read each filter path once per person into a NumPy array for vectorised filtering.
 
         Paths resolve as `person_matches_filters` resolves them. A numerical path is a float
-        array with NaN for no value; a categorical path holds codes, 0 for no value. A path read
+        array, NaN for no value or a value that is not a number (`numeric_filter_value`); a categorical path holds codes, 0 for no value. A path read
         only by `present` filters is categorical; `present` filters fit whichever array the path
         has. A path read both numerically and categorically gets no array, so its filters take
         the scalar path."""
@@ -316,8 +316,9 @@ class BaseDistributor:
             getter = _compile_attribute(path)
             values = [getter(person) for person in people]
             if rule_types == {"numerical"}:
+                numbers = [None if is_missing_value(value) else numeric_filter_value(value) for value in values]
                 self.population_arrays[path] = np.array(
-                    [np.nan if is_missing_value(value) else value for value in values], dtype=float
+                    [np.nan if number is None else number for number in numbers], dtype=float
                 )
             else:
                 # Code 0 is no value, so codes start at 1. Values the same once normalised share a code.

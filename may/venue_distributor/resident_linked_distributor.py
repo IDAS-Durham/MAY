@@ -8,7 +8,12 @@ from may.preflight.config_reader import FAILED, all_or_failed
 from .distributor_settings import parse_filters
 from .base_distributor import BaseDistributor, check_venue_type
 from ._allocation import VenueAllocation
-from ._attribute_check import filter_paths, warn_about_attributes_nobody_has
+from ._attribute_check import (
+    filter_paths,
+    numerical_filter_paths,
+    warn_about_attributes_nobody_has,
+    warn_about_non_numeric_values,
+)
 
 logger = logging.getLogger("resident_linked_distributor")
 
@@ -86,11 +91,15 @@ class ResidentLinkedDistributor(BaseDistributor):
     def person_attribute_reads(self):
         return {"visitor_eligibility.global_filters": filter_paths(self.global_filters)}
 
+    def numerical_filter_reads(self):
+        return {"visitor_eligibility.global_filters": numerical_filter_paths(self.global_filters)}
+
     def allocate(self, world):
         """
         Main allocation logic for large-scale populations.
         """
         warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, world.people)
+        warn_about_non_numeric_values(self.numerical_filter_reads(), self.config_path, world.people)
         start_time = time.time()
         logger.info("=" * 60)
         logger.info(f"Starting ResidentLinkedDistributor: {self.target_venue_type}")

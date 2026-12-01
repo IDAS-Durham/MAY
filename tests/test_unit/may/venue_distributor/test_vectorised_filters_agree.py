@@ -120,3 +120,66 @@ def test_household_ids_read_the_residence_id_not_a_property_named_id():
     distributor._prepare_vectorized_data(SimpleNamespace(people=[person]))
 
     assert distributor.population_arrays["household_ids"].tolist() == [9]
+
+
+# Values read from CSV often arrive as text. Both paths read `score` the same way: numeric text
+# compares as a number; blank text is no value; other text and booleans fail a numerical filter.
+TEXT_POPULATION = [
+    Person(1, score=25),
+    Person(2, score="25"),
+    Person(3, score=" 17.5 "),
+    Person(4, score="1e3"),
+    Person(5, score=""),
+    Person(6, score="  "),
+    Person(7, score="unknown"),
+    Person(8, score=True),
+    Person(9, score=np.int64(30)),
+    Person(10, score=None),
+    Person(11, score=math.nan),
+    Person(12, score=False),
+]
+
+
+def _venue_over_text(filters):
+    distributor = build_distributor({"venue_type": "school", "eligibility": {"global_filters": filters}})
+    distributor._prepare_vectorized_data(TEXT_POPULATION)
+    return distributor
+
+
+def _resident_linked_over_text(filters):
+    distributor = build_distributor(
+        {
+            "distributor_type": "resident_linked",
+            "target_venue_type": "care_home",
+            "visitor_eligibility": {"global_filters": filters},
+        }
+    )
+    distributor._prepare_vectorized_data(SimpleNamespace(people=TEXT_POPULATION))
+    return distributor
+
+
+@pytest.mark.parametrize(
+    "make_distributor", [_venue_over_text, _resident_linked_over_text], ids=["venue", "resident_linked"]
+)
+@pytest.mark.parametrize(
+    "filters, expected_ids",
+    [
+        ([{"attribute": "properties.score", "min": 0}], [1, 2, 3, 4, 9]),
+        ([{"attribute": "properties.score", "max": 25}], [1, 2, 3]),
+        ([{"attribute": "properties.score", "min": 20, "max": 30}], [1, 2, 9]),
+        ([{"attribute": "properties.score", "max": 1}], []),
+        ([{"attribute": "properties.score", "present": True}], [1, 2, 3, 4, 7, 8, 9, 12]),
+        ([{"attribute": "properties.score", "values": ["", "unknown", "25"]}], [1, 2, 7]),
+    ],
+)
+def test_text_values_select_the_same_people_on_both_paths(make_distributor, filters, expected_ids):
+    distributor = make_distributor(filters)
+    rules = distributor.global_filters
+    assert distributor._can_vectorize_filters(rules)
+
+    indices = distributor.population_arrays["indices"]
+    vectorised = distributor.population_arrays["people"][distributor._apply_filters_vectorized(indices, rules)]
+    scalar = [person for person in TEXT_POPULATION if person_matches_filters(person, rules)]
+
+    assert [person.id for person in vectorised] == expected_ids
+    assert [person.id for person in scalar] == expected_ids

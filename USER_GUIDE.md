@@ -1278,8 +1278,9 @@ noted below.
 
 ### 12.1 A person with no value fails the filter
 
-A person with no value for a filtered attribute (the attribute is absent, `None`, or
-NaN) now fails that filter in every distributor. Before:
+A person with no value for a filtered attribute (the attribute is absent, `None`,
+NaN, or blank text such as `""`) now fails that filter in every distributor (blank
+text: §12.7). Before:
 
 - **social_contact_visit** skipped a filter on a built-in the person lacked, and let a
   person with no value through `min`/`max` bounds.
@@ -1344,9 +1345,9 @@ condition sets how values compare:
 
 | Condition        | Passes a person whose value… |
 |------------------|------------------------------|
-| `min` and/or `max` | is a number within the inclusive bounds |
+| `min` and/or `max` | is a number, or text that reads as one, within the inclusive bounds (§12.7) |
 | `values: [...]`  | equals one of the listed values (§12.2) |
-| `present: true`  | is anything (not absent, `None` or NaN) |
+| `present: true`  | is anything (not absent, `None`, NaN or blank text) |
 
 Each mistake below is now a problem found before the build. Findings name the
 filter by position, e.g. `eligibility.global_filters[2]`.
@@ -1440,3 +1441,31 @@ leftover `type:` beside a valid condition gives one finding, not two.
 These rules cover every distributor person filter: `global_filters`, priority group
 `filters` and special-case `filters`. Attribute assignment filters
 (`configs/*/attributes/`) and match `attributes` keep their own `type` key.
+
+### 12.7 Text values in `min`/`max` filters
+
+Values read from CSV, such as `properties.` columns, often arrive as text. A
+`min`/`max` filter now reads them the same way in every distributor and for any
+number of people:
+
+| Person's value | Under `min`/`max` |
+|----------------|-------------------|
+| a number, or text that reads as one (`"25"`, `" 17.5 "`, `"1e3"`) | compared as that number |
+| blank text (`""`, spaces only) | no value: fails (§12.1) |
+| other text (`"unknown"`, `"NA"`) or `true`/`false` | fails |
+
+Blank text is no value for every filter, so it also fails `values` and
+`present: true` filters.
+
+When a step starts, it logs one warning per attribute where people have a value
+that is not a number, with the count and one example. The step then runs; those
+people fail the filter:
+
+```text
+WARNING …/distributors/school_distributor.yaml: 3 people have a value for 'properties.score' that is not a number, e.g. 'unknown' (read by eligibility.global_filters as min/max); they fail those filters
+```
+
+Before, text in a `min`/`max` filter stopped the step part-way through, or for
+large groups (over 1000 people) passed number-like text and stopped on anything
+else, so the same data could pass, fail or stop depending on group size. Blank
+text passed `present: true`.

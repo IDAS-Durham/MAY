@@ -14,7 +14,12 @@ from typing import Any, Dict, Tuple
 from may.preflight.config_reader import FAILED, all_or_failed
 from may.venue_distributor._filtering import person_matches_filters
 from may.venue_distributor.distributor_settings import parse_filters
-from may.venue_distributor._attribute_check import filter_paths, warn_about_attributes_nobody_has
+from may.venue_distributor._attribute_check import (
+    filter_paths,
+    numerical_filter_paths,
+    warn_about_attributes_nobody_has,
+    warn_about_non_numeric_values,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +98,10 @@ class SocialContactVisitDistributor:
         """YAML section → the person attribute paths this distributor reads from it by name."""
         return {"eligibility.global_filters": filter_paths(self.global_filters)}
 
+    def numerical_filter_reads(self) -> Dict[str, Tuple[str, ...]]:
+        """YAML section → the person attribute paths its `min`/`max` filters read."""
+        return {"eligibility.global_filters": numerical_filter_paths(self.global_filters)}
+
     def allocate(self, world) -> Dict[str, Any]:
         """
         Assign visit_social_contact activity to all eligible people.
@@ -109,7 +118,9 @@ class SocialContactVisitDistributor:
         Returns:
             Statistics dictionary
         """
-        warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, world.population.get_all_people())
+        people = world.population.get_all_people()
+        warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, people)
+        warn_about_non_numeric_values(self.numerical_filter_reads(), self.config_path, people)
         logger.info(f"Starting social contact visit allocation...")
         logger.info(f"  Source property: {self.source_property_key}")
         logger.info(f"  Activity key: {self.activity_map_key}")

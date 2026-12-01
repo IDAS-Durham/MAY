@@ -12,7 +12,12 @@ to venues based on flexible rules including:
 from .distributor_settings import parse_fallback, parse_filters
 from .base_distributor import BaseDistributor, check_venue_type, each, resolve_data_path
 from ._allocation import VenueAllocation
-from ._attribute_check import filter_paths, warn_about_attributes_nobody_has
+from ._attribute_check import (
+    filter_paths,
+    numerical_filter_paths,
+    warn_about_attributes_nobody_has,
+    warn_about_non_numeric_values,
+)
 from ._fallbacks import overflowing
 from ._filtering import person_matches_filters
 from ._matching import SELECT_VENUE_STRATEGIES
@@ -331,9 +336,24 @@ class VenueDistributor(BaseDistributor):
             "validation.required_person_attributes": self.config["validation"]["required_person_attributes"],
         }
 
+    def numerical_filter_reads(self):
+        eligibility = self.config["eligibility"]
+        return {
+            "eligibility.global_filters": numerical_filter_paths(eligibility["global_filters"]),
+            "eligibility.priority_allocation.groups.filters": tuple(
+                path
+                for group in eligibility["priority_allocation"]["groups"]
+                for path in numerical_filter_paths(group["filters"])
+            ),
+            "special_cases.condition.filters": tuple(
+                path for case in self.config["special_cases"] for path in numerical_filter_paths(case["condition"]["filters"])
+            ),
+        }
+
     def allocate(self, world):
         """Main entry point: Allocate people to venues."""
         warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, world.people)
+        warn_about_non_numeric_values(self.numerical_filter_reads(), self.config_path, world.people)
         self.world = world
         self.allocated_this_run = 0
 

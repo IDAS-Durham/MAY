@@ -19,16 +19,36 @@ def person_matches_filters(person, filters: Sequence[Dict]) -> bool:
 
 
 def is_missing_value(value) -> bool:
-    """True for a value a person filter treats as no value: None or NaN."""
-    return value is None or (isinstance(value, (float, np.floating)) and np.isnan(value))
+    """True for a value a person filter treats as no value: None, NaN or blank text."""
+    if value is None:
+        return True
+    if isinstance(value, (float, np.floating)):
+        return bool(np.isnan(value))
+    return isinstance(value, str) and not value.strip()
+
+
+def numeric_filter_value(value):
+    """A known (not missing) value as a float for `min`/`max`, or None when it is not a number.
+
+    Numbers and numeric text (" 17.5 ", "1e3") convert; other text and booleans are None."""
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        number = float(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError):
+        return None
+    return None if np.isnan(number) else number
 
 
 def _condition_holds(person_value, filter_rule: Dict) -> bool:
     """True when a known (not missing) `person_value` meets the filter; a `present` filter always does."""
     if filter_rule["type"] == "numerical":
-        if filter_rule["min"] is not None and person_value < filter_rule["min"]:
+        number = numeric_filter_value(person_value)
+        if number is None:
             return False
-        if filter_rule["max"] is not None and person_value > filter_rule["max"]:
+        if filter_rule["min"] is not None and number < filter_rule["min"]:
+            return False
+        if filter_rule["max"] is not None and number > filter_rule["max"]:
             return False
     elif filter_rule["type"] == "categorical":
         # Compared normalised, as the vectorised path compares them: "1", 1 and 1.0 are one value.

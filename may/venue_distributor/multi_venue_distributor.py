@@ -28,7 +28,12 @@ from may.population import Subset
 from may.preflight.config_reader import FAILED, all_or_failed
 from may.utils import path_resolver as pr
 from may.utils.stacked_input import StackedInputError, load_stacked_csv
-from may.venue_distributor._attribute_check import filter_paths, warn_about_attributes_nobody_has
+from may.venue_distributor._attribute_check import (
+    filter_paths,
+    numerical_filter_paths,
+    warn_about_attributes_nobody_has,
+    warn_about_non_numeric_values,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -443,6 +448,9 @@ class MultiVenueDistributor(BaseDistributor):
     def person_attribute_reads(self):
         return {"eligibility.global_filters": filter_paths(self.config["eligibility"]["global_filters"])}
 
+    def numerical_filter_reads(self):
+        return {"eligibility.global_filters": numerical_filter_paths(self.config["eligibility"]["global_filters"])}
+
     def allocate(self, world):
         """
         Main entry point: Allocate venues to people.
@@ -451,6 +459,7 @@ class MultiVenueDistributor(BaseDistributor):
             world: World object containing people, venues, geography
         """
         warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, world.people)
+        warn_about_non_numeric_values(self.numerical_filter_reads(), self.config_path, world.people)
         logger.info("Starting MultiVenueDistributor allocation")
         logger.info(f"Processing venue types: {self.venue_types}")
 
