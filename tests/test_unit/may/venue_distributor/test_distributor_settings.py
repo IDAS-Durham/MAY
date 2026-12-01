@@ -540,6 +540,70 @@ def test_a_filter_bound_written_null_is_no_bound(tmp_path):
     assert parsed.config["eligibility"]["global_filters"] == (filter_rule("age", min=18),)
 
 
+@pytest.mark.parametrize(
+    "written",
+    ["- attribute: age\n", "- attribute: x\n      type: categorical\n"],
+    ids=["bare", "type_only"],
+)
+def test_a_filter_with_no_condition_is_one_problem_naming_present(tmp_path, written):
+    text = f"venue_type: school\neligibility:\n  global_filters:\n    {written}"
+    parsed, report = preflight(write(tmp_path, text))
+
+    assert parsed is None
+    assert keys(report.problems) == ["eligibility.global_filters[1]"]
+    assert "present: true" in report.problems[0].message
+
+
+@pytest.mark.parametrize("value", ["false", '"yes"', ""], ids=["false", "text", "blank"])
+def test_present_other_than_true_is_one_problem(tmp_path, value):
+    text = f"venue_type: school\neligibility:\n  global_filters:\n    - attribute: age\n      present: {value}\n"
+    parsed, report = preflight(write(tmp_path, text))
+
+    assert parsed is None
+    assert keys(report.problems) == ["eligibility.global_filters[1].present"]
+    assert "remove the filter" in report.problems[0].message
+
+
+def test_a_present_only_filter_resolves_to_type_present_whatever_type_is_written(tmp_path):
+    text = """venue_type: school
+eligibility:
+  global_filters:
+    - attribute: properties.workplace_mgu
+      present: true
+    - attribute: sector
+      type: numerical
+      present: true
+"""
+    parsed, report = preflight(write(tmp_path, text))
+
+    assert report.problems == []
+    assert parsed.config["eligibility"]["global_filters"] == (
+        filter_rule("properties.workplace_mgu", type="present"),
+        filter_rule("sector", type="present"),
+    )
+
+
+def test_present_beside_a_range_or_values_is_redundant_and_accepted(tmp_path):
+    text = """venue_type: school
+eligibility:
+  global_filters:
+    - attribute: age
+      min: 18
+      present: true
+    - attribute: sex
+      type: categorical
+      values: [female]
+      present: true
+"""
+    parsed, report = preflight(write(tmp_path, text))
+
+    assert report.problems == []
+    assert parsed.config["eligibility"]["global_filters"] == (
+        filter_rule("age", min=18),
+        filter_rule("sex", type="categorical", values=("female",)),
+    )
+
+
 class Home:
     def __init__(self, kind):
         self.type = kind

@@ -68,6 +68,16 @@ def _resident_linked(filters):
         ([{"attribute": "properties.group", "type": "categorical", "values": ["a"]}], [1, 2]),
         ([{"attribute": "properties.group", "type": "categorical", "values": ["nobody has this"]}], []),
         ([{"attribute": "properties.group", "type": "categorical", "value": "nobody has this"}], []),
+        ([{"attribute": "properties.group", "present": True}], [1, 2, 3]),
+        ([{"attribute": "properties.tenure", "present": True}], [1, 2, 3]),
+        ([{"attribute": "age", "present": True}], [1, 2, 3, 6]),
+        ([{"attribute": "age", "min": 10, "present": True}], [2, 3, 6]),
+        ([{"attribute": "properties.group", "type": "categorical", "values": ["a"], "present": True}], [1, 2]),
+        ([{"attribute": "age", "present": True}, {"attribute": "age", "max": 17}], [1, 2, 6]),
+        (
+            [{"attribute": "properties.group", "present": True}, {"attribute": "group", "type": "categorical", "values": ["b"]}],
+            [3],
+        ),
     ],
 )
 def test_vectorised_and_scalar_paths_select_the_same_people(make_distributor, filters, expected_ids):

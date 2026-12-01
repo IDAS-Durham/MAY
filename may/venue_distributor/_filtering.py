@@ -24,6 +24,7 @@ def is_missing_value(value) -> bool:
 
 
 def _condition_holds(person_value, filter_rule: Dict) -> bool:
+    """True when a known (not missing) `person_value` meets the filter; a `present` filter always does."""
     if filter_rule["type"] == "numerical":
         if filter_rule["min"] is not None and person_value < filter_rule["min"]:
             return False

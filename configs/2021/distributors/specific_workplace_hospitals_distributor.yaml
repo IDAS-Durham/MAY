@@ -34,6 +34,7 @@ eligibility:
     - attribute: "properties.workplace_mgu"
       type: "categorical"
       description: "Geographical unit name for where they are supposed to work"
+      present: true
 
     - attribute: "properties.work_sector"
       type: "categorical"

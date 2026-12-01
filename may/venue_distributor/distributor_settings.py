@@ -131,16 +131,43 @@ def _bound(rule, key):
     return None if rule.value(key) is None else rule.number(key)
 
 
+CONDITION_KEYS = ("min", "max", "value", "values", "present")
+
+
+def _present(rule):
+    """True when `present: true` is written; anything else written there is a problem."""
+    if "present" not in rule.value():
+        return False
+    if rule.value("present") is True:
+        return True
+    rule.problem("takes only true; remove the filter to apply no filter", at="present")
+    return FAILED
+
+
 def _parse_filter(rule):
+    """A resolved person filter. Its `type` is `present` when `present: true` is its only condition."""
+    if rule.failed:
+        return FAILED
+    attribute = rule.name("attribute", give="the attribute the filter reads")
+    if not any(key in rule.value() for key in CONDITION_KEYS):
+        rule.problem("states no condition; give min/max, values, or present: true")
+        return FAILED
+    present = _present(rule)
+    only_present = present is True and not any(key in rule.value() for key in CONDITION_KEYS[:-1])
+    written_type = rule.one_of("type", FILTER_TYPES, default="numerical")
     fields = dict(
-        attribute=rule.name("attribute", give="the attribute the filter reads"),
-        type=rule.one_of("type", FILTER_TYPES, default="numerical"),
+        attribute=attribute,
+        type="present" if only_present and written_type is not FAILED else written_type,
         min=_bound(rule, "min"),
         max=_bound(rule, "max"),
         value=_single_value(rule, "value", instead=REMOVE_FOR_NO_FILTER),
         values=single_values(rule, "values", instead=REMOVE_FOR_NO_FILTER),
+        present=present,
     )
-    return all_or_failed(fields)
+    if all_or_failed(fields) is FAILED:
+        return FAILED
+    del fields["present"]
+    return fields
 
 
 def parse_filters(reader, key):

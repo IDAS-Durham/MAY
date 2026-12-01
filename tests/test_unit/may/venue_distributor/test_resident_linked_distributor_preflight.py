@@ -59,9 +59,9 @@ def test_geography_level_checks_are_skipped_when_geography_is_unknown(tmp_path):
 
 
 @pytest.mark.parametrize("text, key", [
-    ("visitor_eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n",
+    ("visitor_eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n      min: 1\n",
      "visitor_eligibility.global_filters[1].type"),
-    ("visitor_eligibility:\n  global_filters:\n    - type: categorical\n",
+    ("visitor_eligibility:\n  global_filters:\n    - type: categorical\n      values: [a]\n",
      "visitor_eligibility.global_filters[1].attribute"),
     ("visitor_eligibility: household\n", "visitor_eligibility"),
 ], ids=["filter_type", "filter_attribute", "not_mapping"])
@@ -72,7 +72,7 @@ def test_a_bad_visitor_filter_is_a_problem(tmp_path, text, key):
 def test_several_problems_in_one_file_are_all_reported(tmp_path):
     text = (
         "target_venue_type: [care_home]\nlink_level: households\nmultiplier: -1\n"
-        "visitor_eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n"
+        "visitor_eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n      min: 1\n"
     )
 
     report = preflight(write(tmp_path, text))
@@ -92,7 +92,7 @@ def test_the_shipped_care_home_visits_config_passes():
     "",
     VALID + "link_level: households\n",
     VALID + "multiplier: two\n",
-    VALID + "visitor_eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n",
+    VALID + "visitor_eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n      min: 1\n",
 ], ids=["empty", "link_level", "multiplier", "filter_type"])
 def test_from_config_raises_where_preflight_reports_a_problem(tmp_path, text):
     path = write(tmp_path, text)

@@ -294,8 +294,10 @@ class BaseDistributor:
         """Read each filter path once per person into a NumPy array for vectorised filtering.
 
         Paths resolve as `person_matches_filters` resolves them. A numerical path is a float
-        array with NaN for no value; a categorical path holds codes, 0 for no value. A path
-        read both ways gets no array, so its filters take the scalar path."""
+        array with NaN for no value; a categorical path holds codes, 0 for no value. A path read
+        only by `present` filters is categorical; `present` filters fit whichever array the path
+        has. A path read both numerically and categorically gets no array, so its filters take
+        the scalar path."""
         self.population_arrays = {
             "indices": np.arange(len(people), dtype=np.int32),
             "people": np.array(people, dtype=object),
@@ -308,6 +310,7 @@ class BaseDistributor:
             types_by_path.setdefault(filter_rule["attribute"], set()).add(filter_rule["type"])
 
         for path, rule_types in types_by_path.items():
+            rule_types = (rule_types - {"present"}) or {"categorical"}
             if len(rule_types) > 1:
                 continue
             getter = _compile_attribute(path)
@@ -337,7 +340,10 @@ class BaseDistributor:
             return False
         return all(
             rule["attribute"] in self.population_arrays
-            and (rule["attribute"] in self.attribute_mappings) == (rule["type"] == "categorical")
+            and (
+                rule["type"] == "present"
+                or (rule["attribute"] in self.attribute_mappings) == (rule["type"] == "categorical")
+            )
             for rule in filters
         )
 
@@ -355,7 +361,13 @@ class BaseDistributor:
                     mask &= current_values >= rule["min"]
                 if rule["max"] is not None:
                     mask &= current_values <= rule["max"]
+            elif rule["attribute"] not in self.attribute_mappings:
+                # A `present` filter on a numerical array.
+                mask &= ~np.isnan(current_values)
             else:
+                mask &= current_values != 0
+                if rule["type"] == "present":
+                    continue
                 mapping = self.attribute_mappings[rule["attribute"]]
                 allowed_lists = [rule["values"]] if rule["values"] is not None else []
                 if rule["value"] is not None:

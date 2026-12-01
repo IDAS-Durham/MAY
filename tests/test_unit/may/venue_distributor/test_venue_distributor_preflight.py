@@ -59,13 +59,13 @@ GROUP = "eligibility:\n  priority_allocation:\n    groups:\n      - name: young\
 
 
 @pytest.mark.parametrize("text, key", [
-    ("eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n",
+    ("eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n      min: 1\n",
      "eligibility.global_filters[1].type"),
-    ("eligibility:\n  global_filters:\n    - type: numerical\n",
+    ("eligibility:\n  global_filters:\n    - type: numerical\n      min: 1\n",
      "eligibility.global_filters[1].attribute"),
     ("eligibility:\n  global_filters:\n    - age\n", "eligibility.global_filters[1]"),
     ("eligibility:\n  global_filters: age\n", "eligibility.global_filters"),
-    (GROUP + "          - attribute: age\n            type: ordinal\n",
+    (GROUP + "          - attribute: age\n            type: ordinal\n            min: 1\n",
      "eligibility.priority_allocation.groups[1].filters[1].type"),
     ("eligibility:\n  attributes:\n    - name: sex\n      type: ordinal\n",
      "eligibility.attributes[1].type"),
@@ -254,7 +254,7 @@ def test_several_problems_in_one_file_are_all_reported(tmp_path):
         "venue_type: [school]\n"
         "allocation:\n  strategy: clsest\n"
         "fallback:\n  strategy: retry\n"
-        "eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n"
+        "eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n      min: 1\n"
     )
 
     report = preflight(write(tmp_path, text))
