@@ -1300,24 +1300,20 @@ codes, not the person's value. They now compare against the value.
 
 ### 12.4 social_contact_visit uses the shared filter layout
 
-Its `eligibility.global_filters` now take the same keys as every other distributor:
+Its `eligibility.global_filters` now take the same keys as every other distributor
+(§12.6):
 
 ```yaml
 eligibility:
   global_filters:
     - attribute: age
-      type: numerical       # the default
       min: 18
       max: 64
     - attribute: sex
-      type: categorical     # needed for value / values
       values: ["f"]
 ```
 
-`type` defaults to `numerical`. An old filter with `values:` and no `type:` is now a
-numerical filter with no bounds: it passes everyone, with no error. Add
-`type: categorical`. A filter with none of `min`, `max`, `value` or `values` is no
-longer reported. No shipped config uses social contact filters.
+No shipped config uses social contact filters.
 
 ### 12.5 Warning: no person has an attribute
 
@@ -1340,3 +1336,107 @@ not warn. What each distributor checks:
 | resident_linked      | `visitor_eligibility.global_filters` |
 | social_contact_visit | `eligibility.global_filters` |
 | route, property_matching | none |
+
+### 12.6 Writing a filter: one condition, known keys only
+
+A person filter takes only `attribute`, `description` and one condition. The
+condition sets how values compare:
+
+| Condition        | Passes a person whose value… |
+|------------------|------------------------------|
+| `min` and/or `max` | is a number within the inclusive bounds |
+| `values: [...]`  | equals one of the listed values (§12.2) |
+| `present: true`  | is anything (not absent, `None` or NaN) |
+
+Each mistake below is now a problem found before the build. Findings name the
+filter by position, e.g. `eligibility.global_filters[2]`.
+
+**Every filter states a condition.** A filter with only an `attribute` used to pass
+everyone (or, on some paths, everyone with a value). To keep people who have the
+attribute, say so:
+
+```yaml
+before:  - attribute: properties.workplace_sgu
+           type: categorical
+after:   - attribute: properties.workplace_sgu
+           present: true
+```
+
+```text
+eligibility.global_filters[2]: states no condition; give min/max, values, or present: true
+```
+
+`present` takes only `true`. To apply no filter, remove the filter.
+
+**No `type`.** The condition sets the type, so `type:` is a problem, even when it
+agrees with the condition. Before, `type` decided which keys were read, and a filter
+whose `type` disagreed with its condition (or defaulted to `numerical` beside
+`values`) silently passed everyone. Delete the line:
+
+```yaml
+before:  - attribute: age
+           type: numerical
+           min: 18
+after:   - attribute: age
+           min: 18
+```
+
+```text
+eligibility.global_filters[1].type: remove it; the condition sets how values compare
+```
+
+A filter with both `min`/`max` and `values` is a problem: it compares numbers or
+matches values, not both.
+
+**`values` only.** The single-value `value:` key is gone. Write a one-item list:
+
+```yaml
+before:  - attribute: residence.type
+           value: household
+after:   - attribute: residence.type
+           values: [household]
+```
+
+```text
+eligibility.global_filters[1].value: no longer read; write values: [household]
+```
+
+`values: []` passes nobody, so it is a problem too.
+
+**A blank bound is a problem.** `max:` with nothing after it, or `max: null`, used to
+mean "no upper bound". It is now a problem; remove the key for no bound:
+
+```yaml
+before:  - attribute: age
+           min: 18
+           max:
+after:   - attribute: age
+           min: 18
+```
+
+```text
+eligibility.global_filters[1].max: left blank; give a value, or remove the key for no bound
+```
+
+A blank `values:` is reported the same way.
+
+**Unknown keys.** Any other key (`operator`, a misspelt `mni`) used to be ignored
+silently. It is now a problem, with the closest known key as a hint:
+
+```yaml
+before:  - attribute: age
+           mni: 18
+after:   - attribute: age
+           min: 18
+```
+
+```text
+eligibility.global_filters[1].mni: not a known key; did you mean min?
+```
+
+Unknown keys are checked first, and a filter with one is not checked further, so a
+leftover `type:` beside a valid condition gives one finding, not two.
+
+These rules cover every distributor person filter: `global_filters`, priority group
+`filters` and special-case `filters`. Attribute assignment filters
+(`configs/*/attributes/`) and match `attributes` keep their own `type` key.

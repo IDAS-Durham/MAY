@@ -75,11 +75,9 @@ eligibility:
   require_unassigned: true
   global_filters:
     - attribute: "age"
-      type: "numerical"
       min: 5
       max: 19
     - attribute: "residence.type"
-      type: "categorical"
       values: ["household", "boarding_school"]
   exclude:
     households:
@@ -103,7 +101,6 @@ eligibility:
         search_limits: [20, 70]
         filters:
           - attribute: "age"
-            type: "numerical"
             min: 5
             max: 17
         probability_config:
@@ -119,7 +116,7 @@ eligibility:
 
 `require_unassigned` — when `true`, skips anyone who already has `activity_map_key` assigned.
 
-`global_filters` apply to all phases. Each filter has an `attribute` path, a `type` (`"numerical"` or `"categorical"`), and type-specific bounds (`min`/`max`) or allowed `values`. Filters are checked in order; list more restrictive filters first for efficiency. Attribute paths may traverse nested objects using dot notation (e.g. `residence.type`, `properties.workplace_sgu`).
+`global_filters` apply to all phases. Each filter has an `attribute` path and one condition: bounds (`min`/`max`), allowed `values`, or `present: true`. The condition sets how values compare; there is no `type` key (see `USER_GUIDE.md` §12.6). Filters are checked in order; list more restrictive filters first for efficiency. Attribute paths may traverse nested objects using dot notation (e.g. `residence.type`, `properties.workplace_sgu`).
 
 `exclude.households.original_pattern` removes agents from households whose `original_pattern` property matches the given string.
 
