@@ -2,7 +2,7 @@ import math
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from scipy.spatial import cKDTree
 import logging
 from may.preflight.config_reader import FAILED
@@ -10,13 +10,10 @@ from may.preflight.config_stage import ConfigError
 from may.utils import path_resolver as pr
 from may.utils.attribute_access import _compile_attribute, get_attribute
 
+from ._filtering import is_missing_value
 from .distributor_settings import normalise_match_value, parse_distributor_settings
 
 logger = logging.getLogger(__name__)
-
-# Of those, the ones whose values are already integers and go into an array
-# without a categorical mapping.
-_INTEGER_SLOT_ATTRIBUTES = frozenset({"age", "residence.id"})
 
 
 def each(readers):
@@ -96,6 +93,11 @@ class BaseDistributor:
         """The shared sections' settings, problems recorded through `reader`; subclasses
         extend with their own schema. Each section the constructor reads with `.get` must be a mapping."""
         return parse_distributor_settings(reader, context, cls.CONSIDER_BY)
+
+    def person_attribute_reads(self) -> Dict[str, Tuple[str, ...]]:
+        """YAML section → the person attribute paths this distributor reads from it by name;
+        none unless a type reads some."""
+        return {}
 
     def _get_person_location(self, person) -> Optional[Tuple[float, float]]:
         """Get a person's coordinates from the configured location source."""
@@ -288,159 +290,79 @@ class BaseDistributor:
 
         return closest_venues
 
-    def _build_population_arrays(
-        self, people: List, attributes: Optional[List[str]] = None, **kwargs
-    ):
-        """
-        Extract key attributes into NumPy arrays for vectorized filtering.
-        Dynamically builds mappings for categorical attributes.
+    def _build_population_arrays(self, people: List, filters: Sequence[Dict]):
+        """Read each filter path once per person into a NumPy array for vectorised filtering.
 
-        Args:
-            people: List of Person objects
-            attributes: Optional list of attribute names to vectorize (e.g., ['age', 'sex', 'residence.type'])
-        """
-        n = len(people)
-        if n == 0:
-            return
-
-        # Default attributes that are always vectorized if available
-        attrs_to_vectorize = set(["age", "sex"])
-        if attributes:
-            attrs_to_vectorize.update(attributes)
-
+        Paths resolve as `person_matches_filters` resolves them. A numerical path is a float
+        array with NaN for no value; a categorical path holds codes, 0 for no value. A path
+        read both ways gets no array, so its filters take the scalar path."""
         self.population_arrays = {
-            "indices": np.arange(n, dtype=np.int32),
+            "indices": np.arange(len(people), dtype=np.int32),
             "people": np.array(people, dtype=object),
         }
-        self.person_id_to_index = {person.id: i for i, person in enumerate(people)}
+        self.person_id_to_index = {person.id: index for index, person in enumerate(people)}
         self.attribute_mappings = {}
 
-        numerical_attrs = set(kwargs.get("numerical_attributes", []))
+        types_by_path = {}
+        for filter_rule in filters:
+            types_by_path.setdefault(filter_rule["attribute"], set()).add(filter_rule["type"])
 
-        # Each attribute is resolved once per person. The values feed both the
-        # categorical mapping and the array, so a second walk is not needed.
-        for attr in attrs_to_vectorize:
-            getter = _compile_attribute(attr, False)
-            if attr == "age":
-                values = [
-                    get_attribute(p, attr, 0, nested_properties=False) for p in people
-                ]
-            elif attr == "residence.id":
-                values = [
-                    get_attribute(
-                        get_attribute(p, "residence"), "id", -1, nested_properties=False
-                    )
-                    for p in people
-                ]
-            else:
-                values = [getter(p) for p in people]
-
-            if attr in _INTEGER_SLOT_ATTRIBUTES:
-                self.population_arrays[attr] = np.array(values, dtype=np.int32)
-            elif attr in numerical_attrs:
-                self.population_arrays[attr] = np.array(
-                    [self._safe_int(v) for v in values], dtype=np.int32
+        for path, rule_types in types_by_path.items():
+            if len(rule_types) > 1:
+                continue
+            getter = _compile_attribute(path)
+            values = [getter(person) for person in people]
+            if rule_types == {"numerical"}:
+                self.population_arrays[path] = np.array(
+                    [np.nan if is_missing_value(value) else value for value in values], dtype=float
                 )
             else:
-                # Index 0 is reserved for missing values, so mapping starts at 1
-                present = {
-                    v
-                    for v in values
-                    if v is not None
-                    and not (isinstance(v, (float, np.floating)) and np.isnan(v))
+                # Code 0 is no value, so codes start at 1. Values the same once normalised share a code.
+                normalised = [
+                    None if is_missing_value(value) else normalise_match_value(value, case_sensitive=True)
+                    for value in values
+                ]
+                mapping = {
+                    value: code
+                    for code, value in enumerate(sorted({value for value in normalised if value is not None}), start=1)
                 }
-                mapping = {val: i + 1 for i, val in enumerate(sorted(present))}
-                self.attribute_mappings[attr] = mapping
-                self.population_arrays[attr] = np.array(
-                    [mapping.get(v, 0) for v in values], dtype=np.int32
+                self.attribute_mappings[path] = mapping
+                self.population_arrays[path] = np.array(
+                    [mapping.get(value, 0) for value in normalised], dtype=np.int32
                 )
-
-    def _safe_int(self, val: Any) -> int:
-        """Safe conversion to integer, handling None, empty strings, and NaN."""
-        if val is None or val == "":
-            return 0
-        try:
-            # Handle numpy types and floats (including NaN)
-            f_val = float(val)
-            if np.isnan(f_val):
-                return 0
-            return int(f_val)
-        except (ValueError, TypeError, OverflowError):
-            return 0
 
     def _can_vectorize_filters(self, filters: Tuple[Dict, ...]) -> bool:
-        """Check if all filters in the list are supported by the current vectorized arrays."""
+        """True when every filter's path has an array of the filter's type."""
         if not self.population_arrays:
             return False
-        return all(rule["attribute"] in self.population_arrays for rule in filters)
+        return all(
+            rule["attribute"] in self.population_arrays
+            and (rule["attribute"] in self.attribute_mappings) == (rule["type"] == "categorical")
+            for rule in filters
+        )
 
     def _apply_filters_vectorized(
         self, indices: np.ndarray, filters: Tuple[Dict, ...]
     ) -> np.ndarray:
-        """Apply filters using vectorized boolean masks and dynamic mappings."""
-        if len(indices) == 0:
-            return indices
-
+        """The `indices` of people who pass every filter; a person with no value fails."""
         mask = np.ones(len(indices), dtype=bool)
-
         for rule in filters:
-            attr = rule["attribute"]
-            if attr not in self.population_arrays:
-                continue
-
-            current_vals = self.population_arrays[attr][indices]
-
+            current_values = self.population_arrays[rule["attribute"]][indices]
             if rule["type"] == "numerical":
-                min_val, max_val = rule["min"], rule["max"]
-                if min_val is not None:
-                    mask &= current_vals >= min_val
-                if max_val is not None:
-                    mask &= current_vals <= max_val
+                # NaN fails every comparison, so people with no value drop out here.
+                mask &= ~np.isnan(current_values)
+                if rule["min"] is not None:
+                    mask &= current_values >= rule["min"]
+                if rule["max"] is not None:
+                    mask &= current_values <= rule["max"]
             else:
-                # Categorical filter using dynamic mapping
-                mapping = self.attribute_mappings.get(attr, {})
-
-                # Single value filter
-                val = rule["value"]
-                if val is not None:
-                    # Try direct lookup, then normalized lookup
-                    target_code = mapping.get(val)
-                    if target_code is None:
-                        # Normalize both search value and mapping keys if needed
-                        norm_val = normalise_match_value(val, case_sensitive=True)
-                        for m_val, m_code in mapping.items():
-                            if normalise_match_value(m_val, case_sensitive=True) == norm_val:
-                                target_code = m_code
-                                break
-
-                    if target_code is not None:
-                        mask &= current_vals == target_code
-                    else:
-                        mask &= False
-
-                # Multi-value filter
-                vals = rule["values"]
-                if vals:
-                    allowed_codes = []
-                    for v in vals:
-                        code = mapping.get(v)
-                        if code is None:
-                            norm_v = normalise_match_value(v, case_sensitive=True)
-                            for m_val, m_code in mapping.items():
-                                if normalise_match_value(m_val, case_sensitive=True) == norm_v:
-                                    code = m_code
-                                    break
-                        if code is not None:
-                            allowed_codes.append(code)
-
-                    if allowed_codes:
-                        val_mask = np.zeros(len(indices), dtype=bool)
-                        for code in allowed_codes:
-                            val_mask |= current_vals == code
-                        mask &= val_mask
-                    else:
-                        mask &= False
-
+                mapping = self.attribute_mappings[rule["attribute"]]
+                allowed_lists = [rule["values"]] if rule["values"] is not None else []
+                if rule["value"] is not None:
+                    allowed_lists.append([rule["value"]])
+                for allowed in allowed_lists:
+                    keys = {normalise_match_value(value, case_sensitive=True) for value in allowed}
+                    mask &= np.isin(current_values, [mapping[key] for key in keys if key in mapping])
         return indices[mask]
 
     def _increment_venue_count(self, venue):

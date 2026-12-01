@@ -2,16 +2,25 @@ import logging
 import random
 import time
 from typing import Dict, List
+import numpy as np
 from may.geography.geography import check_geo_level
 from may.preflight.config_reader import FAILED, all_or_failed
 from .distributor_settings import parse_filters
 from .base_distributor import BaseDistributor, check_venue_type
 from ._allocation import VenueAllocation
+from ._attribute_check import filter_paths, warn_about_attributes_nobody_has
 
 logger = logging.getLogger("resident_linked_distributor")
 
 # Any other value links people one by one; a typo would silently do that.
 LINK_LEVELS = ("household", "person")
+
+
+def _household_id(person) -> int:
+    """The person's residence id, or -1 with no residence. Reads the venue's own `id`,
+    never a residence property named `id` (a CSV column may set one)."""
+    residence = getattr(person, "residence", None)
+    return -1 if residence is None else residence.id
 
 
 class ResidentLinkedDistributor(BaseDistributor):
@@ -74,10 +83,14 @@ class ResidentLinkedDistributor(BaseDistributor):
         )
         logger.info(f"  Link level: {self.link_level}, Multiplier: {self.multiplier}")
 
+    def person_attribute_reads(self):
+        return {"visitor_eligibility.global_filters": filter_paths(self.global_filters)}
+
     def allocate(self, world):
         """
         Main allocation logic for large-scale populations.
         """
+        warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, world.people)
         start_time = time.time()
         logger.info("=" * 60)
         logger.info(f"Starting ResidentLinkedDistributor: {self.target_venue_type}")
@@ -161,17 +174,14 @@ class ResidentLinkedDistributor(BaseDistributor):
         return {"total_links": total_links}
 
     def _prepare_vectorized_data(self, world):
-        """Build population arrays needed for vectorized filtering/grouping."""
+        """Build the visitor filter arrays and each person's household id (-1 for none)."""
         if self.population_arrays:
             return
-
-        needed_attrs = ["age", "sex", "residence.id"]
-        # Add attributes from filters
-        for filter_rule in self.global_filters:
-            needed_attrs.append(filter_rule["attribute"])
-
-        needed_attrs = list(set(needed_attrs))
-        self._build_population_arrays(world.people, needed_attrs)
+        self._build_population_arrays(world.people, self.global_filters)
+        self.population_arrays["household_ids"] = np.array(
+            [_household_id(person) for person in world.people],
+            dtype=np.int32,
+        )
 
     def _allocate_batch(self, visitor_units: List[List], venues: List) -> int:
         """
@@ -294,7 +304,7 @@ class ResidentLinkedDistributor(BaseDistributor):
         # Read household IDs from the prepared population arrays, then group
         # the original Person objects by those IDs.
         p_indices = [self.person_id_to_index[p.id] for p in people]
-        hh_ids = self.population_arrays["residence.id"][p_indices]
+        hh_ids = self.population_arrays["household_ids"][p_indices]
 
         # The dictionary groups the original Person objects for this batch.
         hh_to_members = {}

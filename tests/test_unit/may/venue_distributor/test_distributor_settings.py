@@ -1074,18 +1074,18 @@ def test_social_contact_visit_keys_resolve_with_defaults(tmp_path):
     }
 
 
-def test_social_contact_visit_filters_hold_every_condition(tmp_path):
+def test_social_contact_visit_filters_use_the_shared_rule_shape(tmp_path):
     text = SOCIAL_CONTACT_VISIT + (
         "eligibility:\n  global_filters:\n"
-        "    - {attribute: age, min: 16}\n"
-        "    - {attribute: properties.status, values: [employed]}\n"
+        "    - {attribute: age, type: numerical, min: 16}\n"
+        "    - {attribute: properties.status, type: categorical, values: [employed]}\n"
     )
     parsed, report = preflight(write(tmp_path, text))
 
     assert report.problems == []
     assert parsed.config["global_filters"] == (
-        {"attribute": "age", "values": None, "min": 16, "max": None},
-        {"attribute": "properties.status", "values": ("employed",), "min": None, "max": None},
+        filter_rule("age", min=16),
+        filter_rule("properties.status", type="categorical", values=("employed",)),
     )
 
 
@@ -1107,7 +1107,7 @@ def test_social_contact_visit_blank_filter_values_are_one_problem(tmp_path, writ
 
     assert parsed is None
     assert keys(report.problems) == ["eligibility.global_filters[1].values"]
-    assert "remove the filter" in report.problems[0].message
+    assert "remove the key to apply no filter" in report.problems[0].message
 
 
 def test_social_contact_visit_filter_values_must_each_be_one_value(tmp_path):
@@ -1142,21 +1142,41 @@ def test_social_contact_visit_builds_without_the_raw_mapping(tmp_path):
     ) == ("visits", "care_home", "friends", "guest", 3, parsed.config["global_filters"])
 
 
-@pytest.mark.parametrize("rule, age, eligible", [
-    ({"attribute": "age", "values": None, "min": 16, "max": None}, 15, False),
-    ({"attribute": "age", "values": None, "min": 16, "max": None}, 16, True),
-    ({"attribute": "age", "values": None, "min": None, "max": 60}, 61, False),
-    ({"attribute": "age", "values": (30,), "min": None, "max": None}, 31, False),
-    ({"attribute": "age", "values": (30,), "min": None, "max": None}, 30, True),
-])
-def test_social_contact_visit_eligibility_follows_the_resolved_rules(tmp_path, rule, age, eligible):
+def _visitor_and_world(**visitor_attributes):
+    """A visitor with one contact who lives in a household, and a world holding both."""
     from types import SimpleNamespace
 
+    contact = SimpleNamespace(id=2, activity_map={"residence": {"household": [object()]}})
+    visitor_properties = {"social_contacts": [2], **visitor_attributes.pop("properties", {})}
+    visitor = SimpleNamespace(id=1, properties=visitor_properties, activities=[], activity_map={}, **visitor_attributes)
+    visitor.add_activity = visitor.activities.append
+    people = {1: visitor, 2: contact}
+    population = SimpleNamespace(get_all_people=lambda: [visitor], get_person=people.get)
+    return visitor, SimpleNamespace(population=population)
+
+
+@pytest.mark.parametrize("rule, visitor_attributes, eligible", [
+    (filter_rule("age", min=16), {"age": 15}, False),
+    (filter_rule("age", min=16), {"age": 16}, True),
+    (filter_rule("age", max=60), {"age": 61}, False),
+    (filter_rule("sex", type="categorical", value="female"), {"sex": "male"}, False),
+    (filter_rule("sex", type="categorical", values=("female",)), {"sex": "female"}, True),
+    (filter_rule("properties.status", type="categorical", values=("employed",)),
+     {"properties": {"status": "employed"}}, True),
+    (filter_rule("age", max=60), {}, False),
+    (filter_rule("properties.income", max=100), {}, False),
+    (filter_rule("properties.status", type="categorical", values=("employed",)), {}, False),
+], ids=["below_min", "at_min", "above_max", "value_differs", "in_values", "property_in_values",
+        "missing_built_in", "missing_property_numerical", "missing_property_categorical"])
+def test_social_contact_visit_eligibility_follows_the_shared_person_filter(tmp_path, rule, visitor_attributes, eligible):
     parsed, _ = preflight(write(tmp_path, SOCIAL_CONTACT_VISIT))
     settings = {**parsed.config, "global_filters": (rule,)}
     distributor = DistributorStep.build(ParsedDistributor(parsed.distributor_class, settings, None))
+    visitor, world = _visitor_and_world(**visitor_attributes)
 
-    assert distributor._check_eligibility(SimpleNamespace(age=age, properties={})) is eligible
+    distributor.allocate(world)
+
+    assert ("visit_social_contact" in visitor.activity_map) is eligible
 
 
 MULTI_VENUE = "distributor_type: multi_venue\nactivity_map_key: leisure\nvenue_types: [gym, pub]\n"

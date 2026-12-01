@@ -12,7 +12,9 @@ to venues based on flexible rules including:
 from .distributor_settings import parse_fallback, parse_filters
 from .base_distributor import BaseDistributor, check_venue_type, each, resolve_data_path
 from ._allocation import VenueAllocation
+from ._attribute_check import filter_paths, warn_about_attributes_nobody_has
 from ._fallbacks import overflowing
+from ._filtering import person_matches_filters
 from ._matching import SELECT_VENUE_STRATEGIES
 from ._special_cases import SPECIAL_CASE_STRATEGIES
 from .probability import (
@@ -315,8 +317,23 @@ class VenueDistributor(BaseDistributor):
                     f"geography.filter."
                 )
 
+    def person_attribute_reads(self):
+        eligibility = self.config["eligibility"]
+        return {
+            "eligibility.global_filters": filter_paths(eligibility["global_filters"]),
+            "eligibility.priority_allocation.groups.filters": tuple(
+                path for group in eligibility["priority_allocation"]["groups"] for path in filter_paths(group["filters"])
+            ),
+            "eligibility.attributes": tuple(attribute["name"] for attribute in eligibility["attributes"]),
+            "special_cases.condition.filters": tuple(
+                path for case in self.config["special_cases"] for path in filter_paths(case["condition"]["filters"])
+            ),
+            "validation.required_person_attributes": self.config["validation"]["required_person_attributes"],
+        }
+
     def allocate(self, world):
         """Main entry point: Allocate people to venues."""
+        warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, world.people)
         self.world = world
         self.allocated_this_run = 0
 
@@ -544,23 +561,13 @@ class VenueDistributor(BaseDistributor):
         )
 
     def _prepare_vectorized_data(self, people: List):
-        """Build population arrays for all attributes used in filters."""
-        attrs = set()
-        numerical_attrs = set()
+        """Build population arrays for every path the global and priority group filters read."""
         eligibility = self.config["eligibility"]
-        filter_lists = [
-            eligibility["global_filters"],
-            *[group["filters"] for group in eligibility["priority_allocation"]["groups"]],
+        filters = [
+            *eligibility["global_filters"],
+            *(rule for group in eligibility["priority_allocation"]["groups"] for rule in group["filters"]),
         ]
-        for filter_list in filter_lists:
-            for filter_rule in filter_list:
-                attrs.add(filter_rule["attribute"])
-                if filter_rule["type"] == "numerical":
-                    numerical_attrs.add(filter_rule["attribute"])
-
-        self._build_population_arrays(
-            people, attributes=list(attrs), numerical_attributes=list(numerical_attrs)
-        )
+        self._build_population_arrays(people, filters)
 
     def _get_unassigned_people(self, world) -> List:
         """Get people for allocation based on require_unassigned setting."""
@@ -639,7 +646,7 @@ class VenueDistributor(BaseDistributor):
                 group_people = [
                     p
                     for p in remaining_people
-                    if self.allocation.person_matches_filters(p, filters)
+                    if person_matches_filters(p, filters)
                 ]
 
             if not group_people:

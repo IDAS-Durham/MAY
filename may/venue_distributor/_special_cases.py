@@ -2,6 +2,7 @@ import logging
 import numpy as np
 from typing import List, Dict, Tuple, Optional
 from may.utils.attribute_access import get_attribute
+from ._filtering import person_matches_filters
 
 logger = logging.getLogger(__name__)
 SPECIAL_CASE_STRATEGIES = {"closest", "random"}
@@ -76,7 +77,7 @@ class _SpecialCasesMixin:
             ):
                 return False
 
-        if not self.person_matches_filters(person, condition["filters"]):
+        if not person_matches_filters(person, condition["filters"]):
             return False
 
         return True

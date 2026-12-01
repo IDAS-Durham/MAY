@@ -36,6 +36,7 @@ from may.geography.geography import check_geo_level
 from may.preflight.config_reader import FAILED, all_or_failed
 from may.utils.attribute_access import get_attribute
 from may.utils.stacked_input import load_stacked_csv
+from may.venue_distributor._attribute_check import warn_about_attributes_nobody_has
 
 logger = logging.getLogger("route_distributor")
 
@@ -582,6 +583,7 @@ class RouteDistributor(BaseDistributor):
         self._prepared = True
 
     def allocate(self, world) -> None:
+        warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, world.population.get_all_people())
         logger.info("=" * 60)
         logger.info("RouteDistributor")
         logger.info("=" * 60)

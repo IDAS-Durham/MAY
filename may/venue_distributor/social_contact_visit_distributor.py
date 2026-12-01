@@ -10,14 +10,13 @@ The activity allows disease modeling to track visits to contacts' homes.
 
 import logging
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Dict, Tuple
 from may.preflight.config_reader import FAILED, all_or_failed
-from may.venue_distributor.distributor_settings import single_values
+from may.venue_distributor._filtering import person_matches_filters
+from may.venue_distributor.distributor_settings import parse_filters
+from may.venue_distributor._attribute_check import filter_paths, warn_about_attributes_nobody_has
 
 logger = logging.getLogger(__name__)
-
-# The conditions `_check_eligibility` applies; a filter with none of them passes everyone.
-FILTER_CONDITIONS = ("values", "min", "max")
 
 
 class SocialContactVisitDistributor:
@@ -51,30 +50,9 @@ class SocialContactVisitDistributor:
             source_property_key=source_property_key,
             subset_key=reader.name("subset_key", default="visitor", give="the venue subset visitors join"),
             max_contacts=max_contacts,
-            global_filters=cls._parse_global_filters(reader.section("eligibility", default={})),
+            global_filters=parse_filters(reader.section("eligibility", default={}), "global_filters"),
         )
         return all_or_failed(settings)
-
-    @staticmethod
-    def _parse_global_filters(eligibility):
-        """`eligibility.global_filters` as a tuple of rules, each with every condition key present."""
-        filter_readers = eligibility.items("global_filters", default=None)
-        if filter_readers is FAILED:
-            return FAILED
-        rules = []
-        for rule in filter_readers or ():
-            attribute = rule.name("attribute", give="the attribute the filter reads")
-            if attribute is not FAILED and not any(condition in rule.keys() for condition in FILTER_CONDITIONS):
-                rule.problem(f"sets none of {list(FILTER_CONDITIONS)}, so it filters nobody out")
-                attribute = FAILED
-            resolved_rule = dict(
-                attribute=attribute,
-                values=single_values(rule, "values", instead="remove the filter"),
-                min=rule.number("min", default=None, give="the lowest value that passes"),
-                max=rule.number("max", default=None, give="the highest value that passes"),
-            )
-            rules.append(all_or_failed(resolved_rule))
-        return all_or_failed(tuple(rules))
 
     def __init__(self, config: Dict, config_path=None):
         """
@@ -111,42 +89,9 @@ class SocialContactVisitDistributor:
             f"max_contacts={self.max_contacts}"
         )
 
-    def _check_eligibility(self, person) -> bool:
-        """
-        Check if a person is eligible based on global filters.
-
-        Args:
-            person: Person object to check
-
-        Returns:
-            True if person passes all filters
-        """
-        for filter_config in self.global_filters:
-            attribute = filter_config["attribute"]
-
-            # Get attribute value (support nested attributes)
-            if attribute.startswith("properties."):
-                prop_name = attribute.split(".", 1)[1]
-                value = person.properties.get(prop_name)
-            elif hasattr(person, attribute):
-                value = getattr(person, attribute)
-            else:
-                continue
-
-            # Check filter conditions
-            if filter_config["values"] is not None:
-                if value not in filter_config["values"]:
-                    return False
-
-            if filter_config["min"] is not None:
-                if value is None or value < filter_config["min"]:
-                    return False
-
-            if filter_config["max"] is not None:
-                if value is None or value > filter_config["max"]:
-                    return False
-
-        return True
+    def person_attribute_reads(self) -> Dict[str, Tuple[str, ...]]:
+        """YAML section → the person attribute paths this distributor reads from it by name."""
+        return {"eligibility.global_filters": filter_paths(self.global_filters)}
 
     def allocate(self, world) -> Dict[str, Any]:
         """
@@ -164,6 +109,7 @@ class SocialContactVisitDistributor:
         Returns:
             Statistics dictionary
         """
+        warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, world.population.get_all_people())
         logger.info(f"Starting social contact visit allocation...")
         logger.info(f"  Source property: {self.source_property_key}")
         logger.info(f"  Activity key: {self.activity_map_key}")
@@ -173,8 +119,7 @@ class SocialContactVisitDistributor:
         for person in all_people:
             self.stats["people_processed"] += 1
 
-            # Check eligibility
-            if not self._check_eligibility(person):
+            if not person_matches_filters(person, self.global_filters):
                 continue
 
             # Get social contacts

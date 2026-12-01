@@ -1,0 +1,113 @@
+"""
+The vectorised filter path and `person_matches_filters` select the same people. A person with
+no value (absent, None or NaN) fails every filter on that path, and categorical values compare
+normalised on both paths.
+"""
+
+import math
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from may.venue_distributor._filtering import person_matches_filters
+from tests.test_unit.may.venue_distributor.distributor_checks import build_distributor
+
+_ABSENT = object()
+
+
+class Person:
+    def __init__(self, person_id, age=_ABSENT, **properties):
+        self.id = person_id
+        if age is not _ABSENT:
+            self.age = age
+        self.sex = "female"
+        self.residence = SimpleNamespace(id=person_id, type="household")
+        self.properties = properties
+        self.activity_map = {}
+
+
+POPULATION = [
+    Person(1, age=4, income=0.4, tenure=1.0, group="a"),
+    Person(2, age=17, income=0.7, tenure="1", group=" a"),
+    Person(3, age=30, income=math.nan, tenure=2, group="b"),
+    Person(4, age=None, income=None, tenure=None, group=None),
+    Person(5, tenure=math.nan, group=math.nan),
+    Person(6, age=12.5, income=3),
+]
+
+
+def _venue(filters):
+    distributor = build_distributor({"venue_type": "school", "eligibility": {"global_filters": filters}})
+    distributor._prepare_vectorized_data(POPULATION)
+    return distributor
+
+
+def _resident_linked(filters):
+    distributor = build_distributor(
+        {
+            "distributor_type": "resident_linked",
+            "target_venue_type": "care_home",
+            "visitor_eligibility": {"global_filters": filters},
+        }
+    )
+    distributor._prepare_vectorized_data(SimpleNamespace(people=POPULATION))
+    return distributor
+
+
+@pytest.mark.parametrize("make_distributor", [_venue, _resident_linked], ids=["venue", "resident_linked"])
+@pytest.mark.parametrize(
+    "filters, expected_ids",
+    [
+        ([{"attribute": "age", "max": 17}], [1, 2, 6]),
+        ([{"attribute": "age", "min": 10}], [2, 3, 6]),
+        ([{"attribute": "properties.income", "min": 0.5}], [2, 6]),
+        ([{"attribute": "income", "max": 0.5}], [1]),
+        ([{"attribute": "properties.tenure", "type": "categorical", "values": [1]}], [1, 2]),
+        ([{"attribute": "tenure", "type": "categorical", "value": "2"}], [3]),
+        ([{"attribute": "properties.group", "type": "categorical", "values": ["a"]}], [1, 2]),
+        ([{"attribute": "properties.group", "type": "categorical", "values": ["nobody has this"]}], []),
+        ([{"attribute": "properties.group", "type": "categorical", "value": "nobody has this"}], []),
+    ],
+)
+def test_vectorised_and_scalar_paths_select_the_same_people(make_distributor, filters, expected_ids):
+    distributor = make_distributor(filters)
+    rules = distributor.global_filters
+    assert distributor._can_vectorize_filters(rules)
+
+    indices = distributor.population_arrays["indices"]
+    vectorised = distributor.population_arrays["people"][distributor._apply_filters_vectorized(indices, rules)]
+    scalar = [person for person in POPULATION if person_matches_filters(person, rules)]
+
+    assert [person.id for person in vectorised] == expected_ids
+    assert [person.id for person in scalar] == expected_ids
+
+
+def test_a_path_read_both_numerically_and_categorically_falls_back_to_the_scalar_path():
+    distributor = _venue(
+        [{"attribute": "age", "min": 1}, {"attribute": "age", "type": "categorical", "values": [4, 30]}]
+    )
+
+    assert not distributor._can_vectorize_filters(distributor.global_filters)
+
+
+def test_household_ids_keep_minus_one_for_people_without_a_residence():
+    homeless = Person(7, age=40)
+    homeless.residence = None
+    distributor = _resident_linked([])
+    distributor.population_arrays = {}
+    distributor._prepare_vectorized_data(SimpleNamespace(people=[*POPULATION, homeless]))
+
+    household_ids = distributor.population_arrays["household_ids"]
+    assert household_ids.dtype == np.int32
+    assert household_ids.tolist() == [1, 2, 3, 4, 5, 6, -1]
+
+
+def test_household_ids_read_the_residence_id_not_a_property_named_id():
+    person = Person(1, age=40)
+    person.residence = SimpleNamespace(id=9, type="household", properties={"id": "CH001"})
+    distributor = _resident_linked([])
+    distributor.population_arrays = {}
+    distributor._prepare_vectorized_data(SimpleNamespace(people=[person]))
+
+    assert distributor.population_arrays["household_ids"].tolist() == [9]

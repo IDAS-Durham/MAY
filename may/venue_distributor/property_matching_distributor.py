@@ -2,6 +2,7 @@ import logging
 from typing import Dict
 from may.preflight.config_reader import FAILED, all_or_failed
 from .base_distributor import BaseDistributor, check_venue_type
+from ._attribute_check import warn_about_attributes_nobody_has
 
 logger = logging.getLogger("property_matching_distributor")
 
@@ -61,6 +62,7 @@ class PropertyMatchingDistributor(BaseDistributor):
         """
         Main allocation logic: Matches people to venues using properties.
         """
+        warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, world.people)
         logger.info("=" * 60)
         logger.info(
             f"Starting PropertyMatchingDistributor: {', '.join(self.target_venue_types)}"

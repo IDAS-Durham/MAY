@@ -51,8 +51,7 @@ def test_max_contacts_must_be_a_positive_whole_number(tmp_path, max_contacts):
     ("eligibility:\n  global_filters: age\n", "eligibility.global_filters"),
     ("eligibility:\n  global_filters:\n    - age\n", "eligibility.global_filters[1]"),
     ("eligibility:\n  global_filters:\n    - min: 16\n", "eligibility.global_filters[1].attribute"),
-    ("eligibility:\n  global_filters:\n    - attribute: age\n", "eligibility.global_filters[1]"),
-], ids=["eligibility_not_mapping", "filters_not_list", "filter_not_mapping", "no_attribute", "no_condition"])
+], ids=["eligibility_not_mapping", "filters_not_list", "filter_not_mapping", "no_attribute"])
 def test_a_bad_eligibility_filter_is_a_problem(tmp_path, text, key):
     assert keys(preflight(write(tmp_path, text)).problems) == [key]
 
@@ -72,8 +71,7 @@ TYPE_LINE = "distributor_type: social_contact_visit\n"
     "",
     TYPE_LINE + "source: social_contacts\n",
     TYPE_LINE + "max_contacts: 0\n",
-    TYPE_LINE + "eligibility:\n  global_filters:\n    - attribute: age\n",
-], ids=["empty", "source", "max_contacts", "no_condition"])
+], ids=["empty", "source", "max_contacts"])
 def test_from_config_raises_where_preflight_reports_a_problem(tmp_path, text):
     path = write(tmp_path, text)
     report = preflight(path)

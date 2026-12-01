@@ -1,10 +1,44 @@
 import logging
 import numpy as np
 from typing import Any, Dict, List, Mapping, Sequence
+from .distributor_settings import normalise_match_value
 from .probability import ProbabilityConfigError, probability_cache_key
 from may.utils.attribute_access import _compile_attribute, get_attribute
 
 logger = logging.getLogger(__name__)
+
+
+def person_matches_filters(person, filters: Sequence[Dict]) -> bool:
+    """True when `person` passes every person filter; a person with no value (None or NaN) fails."""
+    for filter_rule in filters:
+        # Compiled once per attribute path; later calls hit the cache.
+        person_value = _compile_attribute(filter_rule["attribute"])(person)
+        if is_missing_value(person_value) or not _condition_holds(person_value, filter_rule):
+            return False
+    return True
+
+
+def is_missing_value(value) -> bool:
+    """True for a value a person filter treats as no value: None or NaN."""
+    return value is None or (isinstance(value, (float, np.floating)) and np.isnan(value))
+
+
+def _condition_holds(person_value, filter_rule: Dict) -> bool:
+    if filter_rule["type"] == "numerical":
+        if filter_rule["min"] is not None and person_value < filter_rule["min"]:
+            return False
+        if filter_rule["max"] is not None and person_value > filter_rule["max"]:
+            return False
+    elif filter_rule["type"] == "categorical":
+        # Compared normalised, as the vectorised path compares them: "1", 1 and 1.0 are one value.
+        key = normalise_match_value(person_value, case_sensitive=True)
+        if filter_rule["value"] is not None and key != normalise_match_value(filter_rule["value"], case_sensitive=True):
+            return False
+        if filter_rule["values"] is not None and key not in {
+            normalise_match_value(value, case_sensitive=True) for value in filter_rule["values"]
+        }:
+            return False
+    return True
 
 
 class _FilteringMixin:
@@ -57,7 +91,7 @@ class _FilteringMixin:
         filtered_by_exclusions = 0
 
         for person in people:
-            if not self.person_matches_filters(person, global_filters):
+            if not person_matches_filters(person, global_filters):
                 filtered_by_global += 1
                 continue
 
@@ -76,28 +110,6 @@ class _FilteringMixin:
             )
 
         return eligible
-
-    def person_matches_filters(self, person, filters: Sequence[Dict]) -> bool:
-        """Check if person matches all filters in a group."""
-        for filter_rule in filters:
-            # Compiled once per attribute path; later calls hit the cache.
-            person_value = _compile_attribute(filter_rule["attribute"])(person)
-            if person_value is None or not self._check_condition(person_value, filter_rule):
-                return False
-        return True
-
-    def _check_condition(self, person_value, filter_rule: Dict) -> bool:
-        if filter_rule["type"] == "numerical":
-            if filter_rule["min"] is not None and person_value < filter_rule["min"]:
-                return False
-            if filter_rule["max"] is not None and person_value > filter_rule["max"]:
-                return False
-        elif filter_rule["type"] == "categorical":
-            if filter_rule["value"] is not None and person_value != filter_rule["value"]:
-                return False
-            if filter_rule["values"] is not None and person_value not in filter_rule["values"]:
-                return False
-        return True
 
     def person_excluded(self, person, household_exclusions: Mapping[str, Any]) -> bool:
         """Check if person's household has any excluded property value."""

@@ -1266,3 +1266,77 @@ preflight unchecked are now a problem if they hold the wrong kind of value:
 - **route:** `leg_metadata`, `class_map` and `on_miss.set` must be mappings,
   `require_properties` a list, and `origin_source.from` and `destination_source.from`
   text. A blank `on_miss:` is a problem (see 11.2).
+
+---
+
+## 12. Person filters: one rule everywhere
+
+Every distributor now reads and applies person filters (`global_filters`, priority
+group and special-case `filters`) the same way. A config
+that filters on attributes everyone has will place the same people as before, unless
+noted below.
+
+### 12.1 A person with no value fails the filter
+
+A person with no value for a filtered attribute (the attribute is absent, `None`, or
+NaN) now fails that filter in every distributor. Before:
+
+- **social_contact_visit** skipped a filter on a built-in the person lacked, and let a
+  person with no value through `min`/`max` bounds.
+- **The fast (vectorised) filter path** read a missing number as `0`, so `max: 17`
+  let in people with no value, and cut decimals (`17.9` became `17`). It also missed
+  some `properties.` values that the slow path found.
+
+### 12.2 Categorical values compare as one value
+
+`"1"`, `1` and `1.0` are now one value, and surrounding spaces are ignored. Case still
+matters. Before, a `values:` list whose entries matched nobody could, on the fast path,
+pass everyone; it now passes nobody.
+
+### 12.3 resident_linked numerical filters
+
+Numerical `visitor_eligibility.global_filters` were compared against internal category
+codes, not the person's value. They now compare against the value.
+
+### 12.4 social_contact_visit uses the shared filter layout
+
+Its `eligibility.global_filters` now take the same keys as every other distributor:
+
+```yaml
+eligibility:
+  global_filters:
+    - attribute: age
+      type: numerical       # the default
+      min: 18
+      max: 64
+    - attribute: sex
+      type: categorical     # needed for value / values
+      values: ["f"]
+```
+
+`type` defaults to `numerical`. An old filter with `values:` and no `type:` is now a
+numerical filter with no bounds: it passes everyone, with no error. Add
+`type: categorical`. A filter with none of `min`, `max`, `value` or `values` is no
+longer reported. No shipped config uses social contact filters.
+
+### 12.5 Warning: no person has an attribute
+
+When a distributor step starts, it checks each person attribute it reads by name. If no
+person has one (a misspelling, say), it logs one warning per attribute, then runs as
+before, so every person fails that filter:
+
+```text
+WARNING …/distributors/school_distributor.yaml: no person has attribute 'aeg' (read by eligibility.global_filters); did you mean 'age'?
+```
+
+An attribute counts as had if one person has it, even as `None`. A `residence.`
+path counts as had for anyone without a residence, so a misspelt `residence.` path may
+not warn. What each distributor checks:
+
+| Distributor          | Sections checked |
+|----------------------|------------------|
+| single_venue         | `eligibility.global_filters`, priority group `filters`, match attribute names, special-case `filters`, `validation.required_person_attributes` |
+| multi_venue          | `eligibility.global_filters` (only `age` is applied there, as before) |
+| resident_linked      | `visitor_eligibility.global_filters` |
+| social_contact_visit | `eligibility.global_filters` |
+| route, property_matching | none |
