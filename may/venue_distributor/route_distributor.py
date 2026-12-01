@@ -17,22 +17,32 @@ because leg timings are line-relative), ``origin_unit_id`` / ``dest_unit_id``
 ``board_unit_id`` / ``alight_unit_id`` (this leg's stops). They are routing
 facts the router derives, so what "origin" means is still whatever
 origin_source/destination_source the config defined.
+
+``origin_source.level`` is required: besides the origin key, it is the level of
+the rider's residence unit that each lazily created line venue is placed in.
 """
 
 import logging
 import re
 from collections import Counter, defaultdict
 from math import ceil
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 
 import numpy as np
 import pandas as pd
 
-from .base_distributor import BaseDistributor
+from .base_distributor import BaseDistributor, check_venue_type, resolve_data_path
+from may.geography.geography import check_geo_level
+from may.preflight.config_reader import FAILED, all_or_failed
 from may.utils.attribute_access import get_attribute
+from may.utils.stacked_input import load_stacked_csv
 
 logger = logging.getLogger("route_distributor")
+
+# `_derive_key` reads any other type as a bare unit name, so a typo would route silently.
+SOURCE_TYPES = ("ancestor", "property")
+POOL_RULE_NUMBERS = ("speed_kmh", "min_duration_min", "max_duration_min")
+CATCHMENT_NUMBERS = ("max_access_km", "access_speed_kmh")
 
 
 def _slug(name: str) -> str:
@@ -44,39 +54,146 @@ def _slug(name: str) -> str:
 class RouteDistributor(BaseDistributor):
     """Generic route-table-driven distributor (see module docstring)."""
 
-    def __init__(self, config_file: str = None, config_dict: Dict = None):
-        super().__init__(config_file, config_dict)
+    @classmethod
+    def parse(cls, reader, context):
+        settings = super().parse(reader, context)
+        sources = {key: cls._parse_source(reader, key, context) for key in ("origin_source", "destination_source")}
+        origin_source = reader.value("origin_source")
+        # A blank or wrong-type `origin_source` is already a problem.
+        if "origin_source" not in reader.keys() or (
+            isinstance(origin_source, dict) and origin_source.get("level") is None
+        ):
+            reader.problem(
+                "not set; line venues are placed in the rider's unit at this level", at="origin_source.level"
+            )
+            sources["origin_source"] = FAILED
+        pool_rule = None
+        legs_table = None
+        if reader.value("pool_rule"):
+            if "legs_table" in reader.keys():
+                reader.problem("set beside pool_rule, which replaces it; remove one", at="legs_table")
+                legs_table = FAILED
+            pool_rule = cls._parse_pool_rule(reader.section("pool_rule"), context)
+        else:
+            legs_table = cls._parse_legs_table(reader)
+        catchment = None
+        if reader.value("catchment"):
+            catchment = all_or_failed(cls._numbers(reader.section("catchment"), CATCHMENT_NUMBERS))
+        own_settings = dict(
+            activity_map_key=reader.name(
+                "activity_map_key", default="commute", give="the activity legs are registered under"
+            ),
+            leg_venue_type=check_venue_type(reader, "leg_venue_type", default="transport_line"),
+            leg_subset_key=reader.name("leg_subset_key", default="rider", give="the venue subset riders join"),
+            leg_metadata=cls._mapping(reader, "leg_metadata"),
+            **sources,
+            class_source=reader.text(
+                "class_source", default="properties.commute_mode", give="the attribute holding a person's class"
+            ),
+            class_filter=reader.name("class_filter", default=None, give="the class this distributor acts on"),
+            class_map=cls._mapping(reader, "class_map"),
+            on_miss_set=cls._mapping(reader.section("on_miss", default={}), "set"),
+            require_properties=reader.names(
+                "require_properties", default=[], give="a list of the properties a person must have"
+            ),
+            pool_rule=pool_rule,
+            catchment=catchment,
+            legs_table=legs_table,
+        )
+        if settings is FAILED:
+            return FAILED
+        if own_settings["require_properties"] is not FAILED:
+            own_settings["require_properties"] = tuple(own_settings["require_properties"])
+        return all_or_failed({**settings, **own_settings})
 
-        c = self.config
-        self.activity_map_key = c.get("activity_map_key", "commute")
-        self.leg_venue_type = c.get("leg_venue_type", "transport_line")
-        self.leg_subset_key = c.get("leg_subset_key", "rider")
+    @staticmethod
+    def _parse_source(reader, key, context):
+        """A routing key source with every key present, or None when absent."""
+        source = reader.section(key, default=None)
+        if source is None:
+            return None
+        if source.failed:
+            return FAILED
+        return all_or_failed(dict(
+            type=source.one_of("type", SOURCE_TYPES, default="ancestor"),
+            # `from` is read as written, since `get_attribute` reads a dotted path.
+            **{"from": source.text("from", default="geographical_unit", give="the attribute the key comes from")},
+            level=check_geo_level(source, "level", context),
+        ))
+
+    @classmethod
+    def _parse_pool_rule(cls, pool_rule, context):
+        """`pool_rule` with every key present; durations are whole minutes."""
+        numbers = cls._numbers(pool_rule, POOL_RULE_NUMBERS)
+        max_distance_km = pool_rule.number("max_distance_km", default=None, give="the longest pooled journey in km")
+        if max_distance_km not in (None, FAILED):
+            # 0 means no limit.
+            max_distance_km = float(max_distance_km) or None
+        resolved = dict(
+            pool_id_prefix=pool_rule.name("pool_id_prefix", default="pool", give="the prefix of pool line ids"),
+            corridor_level=check_geo_level(pool_rule, "corridor_level", context),
+            max_distance_km=max_distance_km,
+            speed_kmh=numbers["speed_kmh"],
+            min_duration_min=numbers["min_duration_min"],
+            max_duration_min=numbers["max_duration_min"],
+        )
+        for key in ("min_duration_min", "max_duration_min"):
+            if resolved[key] is not FAILED:
+                resolved[key] = int(resolved[key])
+        return all_or_failed(resolved)
+
+    @staticmethod
+    def _parse_legs_table(reader):
+        """The routing table's paths, found against the config's location; required."""
+        return reader.step_data_file(
+            "legs_table",
+            lambda path: resolve_data_path(path, reader.found_path),
+            give="the routing table, or a pool_rule",
+        )
+
+    @staticmethod
+    def _numbers(section, names):
+        """Each setting in `names`, required and read as a number, as a float."""
+        numbers = {name: section.number(name) for name in names}
+        return {name: number if number is FAILED else float(number) for name, number in numbers.items()}
+
+    @staticmethod
+    def _mapping(reader, key):
+        """The mapping at `key` as a dict, `{}` when absent."""
+        section = reader.section(key, default={})
+        return FAILED if section.failed else dict(section.value())
+
+    def __init__(self, config: Dict, config_path=None):
+        super().__init__(config, config_path)
+
+        self.activity_map_key = config["activity_map_key"]
+        self.leg_venue_type = config["leg_venue_type"]
+        self.leg_subset_key = config["leg_subset_key"]
 
         # Per-membership metadata: {dest_field_name: legs_csv_column}
         # e.g. {"t_board_min": "t_board_min", "t_alight_min": "t_alight_min"}.
-        self.leg_metadata = c.get("leg_metadata", {})
+        self.leg_metadata = config["leg_metadata"]
 
         # How to derive the routing-table key for a person.
         # See _derive_keys for the supported shapes.
-        self.origin_source = c.get("origin_source", {})
-        self.destination_source = c.get("destination_source", {})
-        self.class_source = c.get("class_source", "properties.commute_mode")
+        self.origin_source = config["origin_source"]
+        self.destination_source = config["destination_source"]  # None: no destination key
+        self.class_source = config["class_source"]
 
         # Only act on people whose class_source value matches this. Lets us run
         # one distributor instance per route class (train/tube/bus) cleanly.
-        self.class_filter = c.get("class_filter")  # may be None (act on all)
+        self.class_filter = config["class_filter"]  # None: act on all
 
         # person-attribute → mode_class in the routing table. Default identity.
-        self.class_map = c.get("class_map", {})
+        self.class_map = config["class_map"]
 
         # on_miss: { set: { property_name: value } } overwrites a person
         # property when the routing table has no entry for their key.
-        self.on_miss = c.get("on_miss", {}) or {}
-        self.on_miss_set = self.on_miss.get("set", {}) or {}
+        self.on_miss_set = config["on_miss_set"]
 
         # Eligibility: a list of property names the person MUST have set
         # (typically ['commute_mode']).
-        self.require_properties = c.get("require_properties", [])
+        self.require_properties = config["require_properties"]
 
         # Where a journey's legs come from. Exactly one of two sources:
         #
@@ -89,7 +206,7 @@ class RouteDistributor(BaseDistributor):
         #               group. Nothing is stored, because nothing is measured:
         #               the pool identity and duration are pure functions of the
         #               journey's endpoints.
-        self.pool_rule = c.get("pool_rule") or None
+        self.pool_rule = config["pool_rule"]
 
         # Station catchment. Without it, a journey only routes when the rider
         # both lives and works in an MGU that physically contains a stop, which
@@ -97,28 +214,24 @@ class RouteDistributor(BaseDistributor):
         # reason that is an artefact of where MGU boundaries fall. With it, each
         # endpoint snaps to the nearest MGU the table actually serves, and a miss
         # means no stop lies within reach.
-        self.catchment = c.get("catchment") or None
+        self.catchment = config["catchment"]
         if self.catchment is not None:
-            self.max_access_km = float(self.catchment["max_access_km"])
-            self.access_speed_kmh = float(self.catchment["access_speed_kmh"])
+            self.max_access_km = self.catchment["max_access_km"]
+            self.access_speed_kmh = self.catchment["access_speed_kmh"]
         self._catchment_cache = {}  # mgu name -> (served_mgu, access_min) | None
         self._served_names: List[str] = []
         self._served_coords = None
 
-        self.legs_table_path = None
-        if self.pool_rule is None:
-            self.legs_table_path = self._resolve_path(
-                c.get("legs_table", "data/activities/commute/route_legs.csv")
-            )
+        # None when pool_rule replaces it.
+        self.legs_table_paths = config["legs_table"]
 
         if self.pool_rule is not None:
-            pr_cfg = self.pool_rule
-            self.pool_id_prefix = pr_cfg.get("pool_id_prefix", "pool")
-            self.pool_corridor_level = pr_cfg.get("corridor_level")
-            self.pool_max_distance_km = float(pr_cfg.get("max_distance_km", 0)) or None
-            self.pool_speed_kmh = float(pr_cfg["speed_kmh"])
-            self.pool_min_duration = int(pr_cfg["min_duration_min"])
-            self.pool_max_duration = int(pr_cfg["max_duration_min"])
+            self.pool_id_prefix = self.pool_rule["pool_id_prefix"]
+            self.pool_corridor_level = self.pool_rule["corridor_level"]
+            self.pool_max_distance_km = self.pool_rule["max_distance_km"]  # None: no limit
+            self.pool_speed_kmh = self.pool_rule["speed_kmh"]
+            self.pool_min_duration = self.pool_rule["min_duration_min"]
+            self.pool_max_duration = self.pool_rule["max_duration_min"]
 
         # Lazy state, populated in allocate()
         self._prepared = False  # routing table loaded + catchment indexed
@@ -133,40 +246,22 @@ class RouteDistributor(BaseDistributor):
         )
 
     # ---------------------------------------------------------------- helpers
-    def _resolve_path(self, p: str) -> str:
-        from may.utils import path_resolver as pr
-
-        resolved = pr.resolve(p)
-        path = Path(resolved)
-        if path.is_absolute() or path.exists():
-            return str(path)
-        # configs/2021/distributors/foo.yaml -> project root = parent.parent.parent
-        if self.config_path is not None:
-            project_root = self.config_path.parent.parent.parent
-            candidate = project_root / resolved
-            if candidate.exists():
-                return str(candidate)
-        return str(path)
-
     def _load_legs_table(self) -> Dict[Tuple[str, str, str], List[Dict[str, Any]]]:
-        """Load route_legs.csv and index by (origin_mgu, dest_mgu, mode_class)."""
-        legs_path = Path(self.legs_table_path)
-        if not legs_path.exists():
-            logger.warning(
-                f"Legs table not found: {legs_path}. "
-                f"All eligible people will be treated as route misses."
-            )
-            return {}
-
-        # Filter rows by the relevant routing-table mode classes if we have a
-        # class_filter, which keeps memory bounded on huge national tables.
+        """Stack the legs table files and index by (origin_mgu, dest_mgu, mode_class)."""
+        # Keep only the routing-table mode class for this distributor's
+        # class_filter, if any, once the files are stacked.
         mode_classes_keep = None
         if self.class_filter is not None:
             mapped = self.class_map.get(self.class_filter, self.class_filter)
             mode_classes_keep = {mapped}
 
-        logger.info(f"Loading legs table: {legs_path}")
-        df = pd.read_csv(legs_path)
+        logger.info(f"Loading legs table: {self.legs_table_paths}")
+        df = load_stacked_csv(
+            self.legs_table_paths,
+            label="legs table",
+            key_column=["origin_mgu", "dest_mgu", "mode_class", "leg_idx"],
+            column_policy="strict",
+        )
         if mode_classes_keep is not None:
             df = df[df["mode_class"].isin(mode_classes_keep)]
 
@@ -182,7 +277,7 @@ class RouteDistributor(BaseDistributor):
         }
         missing = required - set(df.columns)
         if missing:
-            raise ValueError(f"legs table {legs_path} missing columns: {missing}")
+            raise ValueError(f"legs table {self.legs_table_paths} missing columns: {missing}")
 
         meta_cols = list(self.leg_metadata.values())
         meta_missing = [c for c in meta_cols if c not in df.columns]
@@ -377,8 +472,8 @@ class RouteDistributor(BaseDistributor):
         """
         if not source:
             return None
-        stype = source.get("type", "ancestor")
-        frm = source.get("from", "geographical_unit")
+        stype = source["type"]
+        frm = source["from"]
 
         val = get_attribute(person, frm, nested_properties=False)
         if val is None:
@@ -390,7 +485,7 @@ class RouteDistributor(BaseDistributor):
         if unit is None:
             return None
         if stype == "ancestor":
-            level = source.get("level")
+            level = source["level"]
             if level and unit.level != level:
                 unit = unit.get_ancestor_by_level(level)
             if unit is None:
@@ -417,19 +512,19 @@ class RouteDistributor(BaseDistributor):
         return get_attribute(person, self.class_source, nested_properties=False)
 
     def _get_or_create_line_venue(self, world, line_id: str, person) -> Optional[Any]:
-        """Lazily materialise one venue per line_id. Returns None if no MGU
-        can be resolved (shouldn't happen, since the rider's residence MGU is always
-        loaded)."""
+        """Lazily materialise one venue per line_id. Returns None if the rider
+        has no ancestor at origin_source.level (shouldn't happen, since the
+        rider's residence unit is always loaded)."""
         venue = self._line_to_venue.get(line_id)
         if venue is not None:
             return venue
-        # Attach the line venue to the rider's residence MGU. This MGU is
-        # guaranteed loaded (the rider lives there) and gives the venue a
-        # stable, deterministic location for HDF5 partitioning.
-        mgu_level = world.geography.levels[1]  # batch-partition level
+        # Attach the line venue to the rider's residence unit at
+        # origin_source.level. That unit is guaranteed loaded (the rider lives
+        # there) and gives the venue a stable, deterministic location.
+        placement_level = self.origin_source["level"]
         geo_unit = get_attribute(person, "geographical_unit")
-        if geo_unit is not None and geo_unit.level != mgu_level:
-            geo_unit = geo_unit.get_ancestor_by_level(mgu_level)
+        if geo_unit is not None and geo_unit.level != placement_level:
+            geo_unit = geo_unit.get_ancestor_by_level(placement_level)
         if geo_unit is None:
             return None
         # No per-venue properties: line_id is recorded as venue.name below

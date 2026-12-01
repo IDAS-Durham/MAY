@@ -14,25 +14,27 @@ class _AllocationMixin:
         venues: List,
         allow_overflow: bool = False,
         group_search_limits=None,
+        allocation=None,
     ) -> int:
-        """Allocate a specific group of people with geo-unit level caching and attribute batching."""
+        """Allocate a specific group of people with geo-unit level caching and attribute batching.
+
+        `allocation` defaults to the distributor's own."""
         allocated_count = 0
         total_people = len(people)
         people_processed = 0
         progress_interval = max(1, total_people // 10)
 
-        selection_config = self.config.get("venue_selection", {})
-        target_count = selection_config.get("count", 5)
+        venue_selection = self.owner.config["venue_selection"]
 
-        # STRICT LIMITS: default to target_count * 4 if no limits provided.
-        # This avoid expensive None (all venues) searches.
+        # STRICT LIMITS: the parsed default is count * 4, which avoids expensive
+        # None (all venues) searches.
         search_limits = (
             group_search_limits
             if group_search_limits is not None
-            else selection_config.get("search_limits", [target_count * 4])
+            else venue_selection["search_limits"]
         )
         if not search_limits:
-            search_limits = [target_count * 4]
+            search_limits = [venue_selection["count"] * 4]
 
         # Clean search limits and remove None/unlimited cases
         clean_limits = []
@@ -67,7 +69,7 @@ class _AllocationMixin:
             )
 
             if not allow_overflow and not self.owner._filter_venues_by_capacity(
-                geo_nearby
+                geo_nearby, allocation
             ):
                 people_processed += len(geo_people)
                 self._log_progress(
@@ -95,7 +97,7 @@ class _AllocationMixin:
                     for person in people_group:
                         venue = None
                         with_cap = self.owner._filter_venues_by_capacity(
-                            eligible_venues
+                            eligible_venues, allocation
                         )
                         if with_cap:
                             # Selection strategy (e.g., closest) will pick from available venues
@@ -168,10 +170,8 @@ class _AllocationMixin:
         pool_cache = {}
 
         # Determine strategy once
-        strategy = self.config.get("allocation", {}).get("strategy", "random")
-        respect_capacity = self.config.get("venue_selection", {}).get(
-            "respect_capacity", True
-        )
+        strategy = self.owner.config["allocation_choices"]["strategy"]
+        respect_capacity = self.owner.config["venue_selection"]["respect_capacity"]
 
         for geo_unit, geo_people in people_by_geo.items():
             venue_search_unit = (
@@ -210,8 +210,7 @@ class _AllocationMixin:
                 if cache_key not in pool_cache:
                     eligible_pool = (
                         venues_by_geo.get(venue_search_unit.name, [])
-                        if self.config.get("venue_selection", {}).get("consider_by")
-                        == "geo_unit"
+                        if self.owner.config["venue_selection"]["consider_by"] == "geo_unit"
                         else self.find_eligible_venues_for_location((lat, lon), venues)
                     )
 
@@ -483,8 +482,12 @@ class _AllocationMixin:
         self.owner.allocated_this_run += allocated
         return unallocated
 
-    def allocate_individual(self, people: List, venues: List) -> List:
-        """Allocate people individually."""
+    def allocate_individual(
+        self, people: List, venues: List, venue_selection=None, allocation=None
+    ) -> List:
+        """Allocate people individually; `venue_selection` and `allocation` default to the
+        distributor's own."""
+        venue_selection = venue_selection or self.owner.config["venue_selection"]
         allocated = 0
         unallocated = []
         total = len(people)
@@ -496,17 +499,13 @@ class _AllocationMixin:
                 unallocated.append(person)
                 continue
 
-            pool = self.find_eligible_venues_for_location(loc, venues)
-            # STRICT DEFAULT: Only use first limit or small pool
-            search_limits = self.config.get("venue_selection", {}).get(
-                "search_limits", [20]
-            )
+            pool = self.find_eligible_venues_for_location(loc, venues, venue_selection)
             p_venues = self.filter_venues_with_expansion(
-                person, venues, pool, loc, search_limits
+                person, venues, pool, loc, venue_selection["search_limits"]
             )
 
             if p_venues:
-                with_cap = self.owner._filter_venues_by_capacity(p_venues)
+                with_cap = self.owner._filter_venues_by_capacity(p_venues, allocation)
                 if with_cap:
                     venue = self.select_venue(person, with_cap, loc)
                     if venue:

@@ -1,6 +1,7 @@
 import logging
 from typing import Dict
-from .base_distributor import BaseDistributor
+from may.preflight.config_reader import FAILED, all_or_failed
+from .base_distributor import BaseDistributor, check_venue_type
 
 logger = logging.getLogger("property_matching_distributor")
 
@@ -14,31 +15,40 @@ class PropertyMatchingDistributor(BaseDistributor):
     - Link people to specific workplaces using a 'company_id' property.
     """
 
-    def __init__(self, config_file: str = None, config_dict: Dict = None):
-        super().__init__(config_file, config_dict)
+    @classmethod
+    def parse(cls, reader, context):
+        settings = super().parse(reader, context)
+        own_settings = dict(
+            target_venue_type=cls._parse_target_venue_types(reader),
+            mapping_key=reader.name("mapping_key", give="the person property to match on"),
+            venue_property=reader.name("venue_property", give="the venue property to match on"),
+            activity_name=reader.name("activity_name", give="the activity people are registered under"),
+            subset_key=reader.name("subset_key", default="resident", give="the venue subset people join"),
+            activity_type=reader.name("activity_type", default=None, give="the activity type people are nested under"),
+        )
+        if settings is FAILED:
+            return FAILED
+        return all_or_failed({**settings, **own_settings})
 
-        # Configuration
-        target_type = self.config.get("target_venue_type", "household")
-        if isinstance(target_type, str):
-            self.target_venue_types = [target_type]
-        else:
-            self.target_venue_types = list(target_type)
+    @staticmethod
+    def _parse_target_venue_types(reader):
+        """`target_venue_type` as a tuple of venue types, a single name or a list."""
+        if isinstance(reader.value("target_venue_type"), list):
+            venue_types = reader.names("target_venue_type", give="a list of venue type names")
+            return FAILED if venue_types is FAILED else tuple(venue_types)
+        # Unset means 'household', which a residence block, not the venues config, may supply.
+        venue_type = check_venue_type(reader, "target_venue_type", default="household")
+        return FAILED if venue_type is FAILED else (venue_type,)
 
-        # Required configuration; fail loud on missing keys
-        required_keys = ["mapping_key", "venue_property", "activity_name"]
-        missing_keys = [key for key in required_keys if key not in self.config]
-        if missing_keys:
-            raise ValueError(
-                f"PropertyMatchingDistributor missing required config keys: {missing_keys}"
-            )
+    def __init__(self, config: Dict, config_path=None):
+        super().__init__(config, config_path)
 
-        self.mapping_key = self.config["mapping_key"]
-        self.venue_property = self.config["venue_property"]
-        self.activity_name = self.config["activity_name"]
-
-        # Optional configuration
-        self.subset_key = self.config.get("subset_key", "resident")
-        self.activity_type_override = self.config.get("activity_type", None)
+        self.target_venue_types = list(config["target_venue_type"])
+        self.mapping_key = config["mapping_key"]
+        self.venue_property = config["venue_property"]
+        self.activity_name = config["activity_name"]
+        self.subset_key = config["subset_key"]
+        self.activity_type_override = config["activity_type"]
 
         logger.info(
             f"Initialized PropertyMatchingDistributor for types: {self.target_venue_types}"

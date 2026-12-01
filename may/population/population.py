@@ -6,16 +6,37 @@ Population manager for MAY.
 Handles population generation and distribution across geographical units.
 """
 
+import glob
 import os
 import logging
 import numpy as np
 import pandas as pd
 from collections import defaultdict
-from typing import Dict
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
 
 from .person import Person
+from may.geography.geography import check_geo_level
+from may.preflight.config_reader import FAILED, ConfigReader
+from may.preflight.config_stage import ConfigError, ConfigStage
+from may.utils import path_resolver as pr
 
 logger = logging.getLogger("population")
+
+DEFAULT_DATA_DIR = "data/population"
+DEFAULT_TYPE = "matrix"
+VALID_TYPES = ("matrix", "explicit", "explicit_batch")
+DEFAULT_MALE_FILE = "demographics_male.csv"
+DEFAULT_FEMALE_FILE = "demographics_female.csv"
+BATCH_FILE_PATTERN = "*_pop.csv"
+
+# Keys each type reads; any other of these set under that type is ignored.
+_TYPE_KEYS = {
+    "matrix": {"demographics_male_file", "demographics_female_file"},
+    "explicit": {"filename", "column_mapping"},
+    "explicit_batch": {"level", "column_mapping"},
+}
+_TYPE_SPECIFIC_KEYS = set().union(*_TYPE_KEYS.values())
 
 
 class PopulationError(Exception):
@@ -24,7 +45,83 @@ class PopulationError(Exception):
     process exit."""
 
 
-class PopulationManager:
+class PopulationConfigError(ConfigError, PopulationError):
+    """The `population` config block cannot be used; `.report` holds the findings."""
+
+
+@dataclass(frozen=True)
+class PopulationConfig:
+    """Parsed `population` config block; read by `PopulationManager.parse`.
+
+    `data_dir` is `${...}`-resolved. Data files (`filename`, `male_file`,
+    `female_file`) are lists of absolute paths, checked to exist. Keys the chosen
+    type ignores are `None` (`{}` for `column_mapping`). Fields of a block with
+    problems may be `FAILED`."""
+
+    data_dir: str
+    type: str
+    column_mapping: dict = field(default_factory=dict)
+    filename: Optional[List[str]] = None
+    male_file: Optional[List[str]] = None
+    female_file: Optional[List[str]] = None
+    level: Optional[str] = None
+
+
+def _check_batch_data_dir(reader: ConfigReader, data_dir) -> None:
+    """`explicit_batch` reads `<unit>_pop.csv` per unit; the units are unknown before
+    the geography loads, so at least one such file must exist."""
+    if data_dir is FAILED:
+        return
+    if not os.path.isdir(data_dir):
+        reader.problem(f"{os.path.abspath(data_dir)} not found", at="data_dir")
+    elif not glob.glob(os.path.join(glob.escape(data_dir), BATCH_FILE_PATTERN)):
+        reader.problem(
+            f"no {BATCH_FILE_PATTERN} files in {os.path.abspath(data_dir)}; "
+            "type 'explicit_batch' reads one per unit of `level`",
+            at="data_dir",
+        )
+
+
+def _parse_column_mapping(reader: ConfigReader):
+    """Field → column name; a bad column is a problem at its field, siblings still read."""
+    mapping_reader = reader.section("column_mapping", default={})
+    field_names = mapping_reader.keys()
+    if field_names is FAILED:
+        return FAILED
+    column_mapping = {}
+    for field_name in field_names:
+        column_name = mapping_reader.name(field_name, give="a column name")
+        if column_name is not FAILED:
+            column_mapping[field_name] = column_name
+    if len(column_mapping) != len(field_names):
+        return FAILED
+    return column_mapping
+
+
+def _parse_explicit_filename(reader: ConfigReader, data_dir):
+    """The one population file, as a one-item path list; a list is not accepted."""
+    if isinstance(reader.value("filename"), list):
+        reader.problem("must be a path; got a list", at="filename")
+        return FAILED
+    return reader.data_file("filename", data_dir, give="a path")
+
+
+def _parse_batch_level(reader: ConfigReader, context):
+    """The required `level`, known to the geography once it parsed."""
+    level = reader.name("level", give="a geo level name")
+    if level is FAILED:
+        return FAILED
+    return check_geo_level(reader, "level", context)
+
+
+def _warn_unused_keys(reader: ConfigReader, population_type: str) -> None:
+    written_keys = set(reader.keys())
+    for key in sorted(_TYPE_SPECIFIC_KEYS - _TYPE_KEYS[population_type]):
+        if key in written_keys:
+            reader.warning(f"ignored by population type {population_type!r}", at=key)
+
+
+class PopulationManager(ConfigStage):
     """
     Manages population generation and distribution.
 
@@ -50,6 +147,71 @@ class PopulationManager:
 
     def __len__(self):
         return len(self.people)
+
+    display_name = "Population"
+    config_error = PopulationConfigError
+    config_key = "population"
+
+    @classmethod
+    def parse(cls, reader: ConfigReader, context) -> PopulationConfig:
+        """Read a `population` block; `explicit_batch` `level` is checked against
+        `context[Geography]`."""
+        if not reader.keys():
+            reader.warning(
+                f"no population settings; defaults in use: type {DEFAULT_TYPE!r}, "
+                f"data_dir {DEFAULT_DATA_DIR!r}, files {DEFAULT_MALE_FILE!r} / "
+                f"{DEFAULT_FEMALE_FILE!r}"
+            )
+        data_dir = reader.data_dir(default=DEFAULT_DATA_DIR)
+        population_type = reader.one_of("type", VALID_TYPES, default=DEFAULT_TYPE)
+        if population_type is FAILED:
+            return PopulationConfig(data_dir=data_dir, type=FAILED)
+        _warn_unused_keys(reader, population_type)
+
+        column_mapping = {}
+        if population_type != "matrix":
+            column_mapping = _parse_column_mapping(reader)
+
+        filename = male_file = female_file = level = None
+        if population_type == "explicit":
+            filename = _parse_explicit_filename(reader, data_dir)
+        elif population_type == "matrix":
+            male_file = reader.data_file(
+                "demographics_male_file", data_dir, default=DEFAULT_MALE_FILE
+            )
+            female_file = reader.data_file(
+                "demographics_female_file", data_dir, default=DEFAULT_FEMALE_FILE
+            )
+        else:  # explicit_batch
+            level = _parse_batch_level(reader, context)
+            _check_batch_data_dir(reader, data_dir)
+
+        return PopulationConfig(
+            data_dir=data_dir,
+            type=population_type,
+            column_mapping=column_mapping,
+            filename=filename,
+            male_file=male_file,
+            female_file=female_file,
+            level=level,
+        )
+
+    @classmethod
+    def build(cls, parsed: PopulationConfig, *, geography) -> "PopulationManager":
+        """Load the population the parsed block names onto the live `geography`."""
+        population = cls(geography=geography, data_dir=parsed.data_dir)
+        if parsed.type == "explicit_batch":
+            population.load_batch_explicit_from_csv(
+                data_dir=parsed.data_dir, column_mapping=parsed.column_mapping, level=parsed.level
+            )
+        elif parsed.type == "explicit":
+            population.load_explicit_from_csv(
+                filename=parsed.filename, column_mapping=parsed.column_mapping
+            )
+        else:  # matrix
+            population.load_demographics_from_csv(parsed.male_file, parsed.female_file)
+            population.generate_population()
+        return population
 
     @staticmethod
     def _create_nested_defaultdict():
@@ -80,16 +242,17 @@ class PopulationManager:
             male_file: Filename or list of filenames for male demographics
             female_file: Filename or list of filenames for female demographics
         """
-        from may.utils.stacked_input import as_path_list, load_stacked_csv
+        from may.utils.stacked_input import load_stacked_csv
 
-        male_paths = [
-            os.path.join(self.data_dir, p)
-            for p in as_path_list(male_file, "population.demographics_male_file")
-        ]
-        female_paths = [
-            os.path.join(self.data_dir, p)
-            for p in as_path_list(female_file, "population.demographics_female_file")
-        ]
+        try:
+            male_paths = pr.data_file_paths(
+                male_file, self.data_dir, "population.demographics_male_file"
+            )
+            female_paths = pr.data_file_paths(
+                female_file, self.data_dir, "population.demographics_female_file"
+            )
+        except pr.DataFileNotFoundError as error:
+            raise PopulationError(f"Demographics {error}") from error
 
         # Get the smallest geographical level from the loaded geography
         # to filter demographics to only relevant geo units
@@ -195,13 +358,19 @@ class PopulationManager:
         )
         logger.info(f"Total people in demographics: {total_people:,}")
 
-    def load_explicit_from_csv(self, filename: str, column_mapping: Dict[str, str]):
+    def load_explicit_from_csv(self, filename, column_mapping: Dict[str, str]):
         """
-        Load individual-level population data from a CSV file.
+        Load individual-level population data from one CSV file.
+
+        `filename` is a path, or a one-item list of paths; relative to `data_dir`.
         """
-        path = os.path.join(self.data_dir, filename)
-        if not os.path.exists(path):
-            raise PopulationError(f"Explicit population file not found: {path}")
+        try:
+            paths = pr.data_file_paths(filename, self.data_dir, "population.filename")
+        except pr.DataFileNotFoundError as error:
+            raise PopulationError(f"Explicit population {error}") from error
+        if len(paths) != 1:
+            raise PopulationError(f"Explicit population takes one file; got {filename!r}")
+        (path,) = paths
 
         logger.info(f"Loading explicit population from {path}")
         df = pd.read_csv(path)
@@ -498,25 +667,23 @@ class PopulationManager:
         }
 
     def load_batch_explicit_from_csv(
-        self, data_dir: str, column_mapping: Dict[str, str]
+        self, data_dir: str, column_mapping: Dict[str, str], level: str
     ):
         """
-        Load individual-level population data from multiple MGU-level CSV files.
+        Load individual-level population data from one `<unit>_pop.csv` per unit of `level`.
         """
-        # 1. Identify all units at the batch-partition level (levels[1])
-        mgu_units = self.geography.get_units_by_level(self.geography.levels[1])
-        mgu_names = set(mgu_units.keys())
+        unit_names = set(self.geography.get_units_by_level(level).keys())
 
         # Reset ID counter once for the whole batch
         Person.reset_counter()
 
         logger.info(
-            f"Starting batch explicit population load for {len(mgu_names)} MGUs"
+            f"Starting batch explicit population load for {len(unit_names)} {level} units"
         )
 
         total_files = 0
-        for mgu_name in mgu_names:
-            filename = f"{mgu_name}_pop.csv"
+        for unit_name in unit_names:
+            filename = f"{unit_name}_pop.csv"
             path = os.path.join(data_dir, filename)
             if not os.path.exists(path):
                 continue
@@ -537,4 +704,10 @@ class PopulationManager:
 
             self.load_explicit_from_df(df, column_mapping)
 
+        if total_files == 0:
+            raise PopulationError(
+                f"Batch explicit population: no population files in {data_dir} for "
+                f"any of the {len(unit_names)} {level} units (expected <unit>_pop.csv); "
+                "check `level` and `data_dir`."
+            )
         logger.info(f"Batch load complete. Processed {total_files} files.")

@@ -12,7 +12,15 @@ import h5py
 import numpy as np
 from datetime import datetime
 from collections import defaultdict
-from .serialization_config import SerializationConfig
+from dataclasses import dataclass
+from typing import Optional
+
+from may.geography.venue_manager import VenueManager
+from may.preflight.config_reader import FAILED, ConfigReader
+from may.preflight.config_stage import ConfigError, ConfigStage
+from may.utils import path_resolver as pr
+from .serialization_config import SerialisationConfig, SerialisationError, parse_schema
+from .venue_property_gaps import venue_property_gaps
 from .property_types import (
     PropertyTypeError,
     describe_problems,
@@ -21,6 +29,21 @@ from .property_types import (
 )
 
 logger = logging.getLogger("world_serializer")
+
+DEFAULT_ENABLED = True
+DEFAULT_OUTPUT_DIR = "."
+DEFAULT_FILENAME = "world_state.h5"
+
+
+@dataclass(frozen=True)
+class SerialisationSettings:
+    """Parsed `serialization` block. `schema` is `None` when disabled."""
+
+    enabled: bool
+    schema_path: Optional[str]
+    schema: Optional[SerialisationConfig]
+    output_dir: str
+    filename: str
 
 
 def _encode_json(value):
@@ -43,22 +66,55 @@ def _encode_json(value):
         )
 
 
-class WorldSerializer:
+def _disabled_output_path(block: dict, key: str, default: str) -> str:
+    """Resolved `block[key]`; `default` if unset or not a path. Disabled serialisation checks
+    nothing, but the build still writes its profile under `output_dir`."""
+    value = block.get(key)
+    if not isinstance(value, str) or not value:
+        return pr.resolve(default)
+    return pr.resolve(value)
+
+
+def _output_path(reader: ConfigReader, key: str, default: str):
+    """Resolved path at `key`, `default` if absent; `FAILED` on a problem."""
+    value = reader.name(key, default=default, give="a path")
+    return FAILED if value is FAILED else pr.resolve(value)
+
+
+def _warn_venue_property_gaps(file_reader: ConfigReader, schema: SerialisationConfig, venue_config) -> None:
+    """Warn of schema venue properties absent from the venue files, under the schema file."""
+    try:
+        gaps = venue_property_gaps(schema, venue_config)
+    except Exception as error:
+        # Advisory check: an unreadable venue file must not
+        # stop preflight, but the user is told the check did not run.
+        file_reader.warning(f"venue property check skipped: {error}")
+        return
+    for venue_type, property_name, columns in gaps:
+        file_reader.warning(
+            f"{property_name!r} not in the venue files; they carry {columns}",
+            at=f"venues.types.{venue_type}.properties",
+        )
+
+
+class SerialisationConfigError(ConfigError, SerialisationError):
+    """The `serialization` config block cannot be used; `.report` holds the findings."""
+
+
+class WorldSerializer(ConfigStage):
     """
     Serializes World object to HDF5 format for C++ consumption.
 
-    Uses SerializationConfig to determine which properties to include.
+    Uses a parsed SerialisationConfig to determine which properties to include.
     Exports data in Structure-of-Arrays (SoA) format for efficient C++ loading.
     """
 
-    def __init__(self, config_file):
+    def __init__(self, schema: SerialisationConfig):
         """
-        Initialize WorldSerializer.
-
         Args:
-            config_file: Path to serialization YAML configuration
+            schema: Parsed serialisation schema (`SerialisationConfig.from_file`).
         """
-        self.config = SerializationConfig(config_file)
+        self.config = schema
         self.compression_settings = {
             "compression": self.config.output_settings.get("compression", "gzip"),
             "compression_level": self.config.output_settings.get(
@@ -66,6 +122,55 @@ class WorldSerializer:
             ),
         }
         self.registries = {}  # Registry of string-to-int mappings
+
+    display_name = "Serialisation"
+    config_error = SerialisationConfigError
+    config_key = "serialization"
+
+    @classmethod
+    def parse(cls, reader: ConfigReader, context) -> Optional[SerialisationSettings]:
+        """Read a `serialization` block and its schema file. When enabled and
+        `context[VenueManager]` parsed, warn of schema venue properties the venue files lack.
+
+        `enabled: false` checks nothing; the schema is then not loaded."""
+        venue_config = context[VenueManager]
+        enabled = reader.true_or_false("enabled", default=DEFAULT_ENABLED)
+        if enabled is FAILED:
+            return None
+        if not enabled:
+            block = reader.value()
+            return SerialisationSettings(
+                enabled=False,
+                schema_path=None,
+                schema=None,
+                output_dir=_disabled_output_path(block, "output_dir", DEFAULT_OUTPUT_DIR),
+                filename=_disabled_output_path(block, "filename", DEFAULT_FILENAME),
+            )
+
+        output_dir = _output_path(reader, "output_dir", DEFAULT_OUTPUT_DIR)
+        filename = _output_path(reader, "filename", DEFAULT_FILENAME)
+        file_reader = reader.config_file(
+            "config_file", data_dir=None, give="a schema file, or set enabled: false"
+        )
+        schema = parse_schema(file_reader)
+        if (
+            venue_config is not None
+            and not file_reader.failed
+            and schema.venue_type_properties is not FAILED
+        ):
+            _warn_venue_property_gaps(file_reader, schema, venue_config)
+        return SerialisationSettings(
+            enabled=True,
+            schema_path=file_reader.found_path,
+            schema=schema,
+            output_dir=output_dir,
+            filename=filename,
+        )
+
+    @classmethod
+    def build(cls, parsed: SerialisationSettings) -> SerialisationSettings:
+        """The parsed settings are what the build uses."""
+        return parsed
 
     def export(self, world, output_file):
         """

@@ -22,10 +22,12 @@ Population (28 people across 3 SGUs):
 import pytest
 import numpy as np
 
+from tests.test_unit.may.config_contexts import geography_context
 from may.geography import Geography
 from may.population.population import PopulationManager
 from may.geography.venue_manager import VenueManager
 from may.residence.household_distributor import HouseholdDistributor
+from tests.test_unit.may.residence.household_checks import build_household_distributor
 from may.residence.venue_allocator import (
     _get_eligible_people,
     _apply_strategy,
@@ -59,19 +61,25 @@ def population_manager(geography):
 
 @pytest.fixture
 def venue_manager(geography):
-    vm = VenueManager(geography, data_dir=f"{STRESS_DATA}/venues")
-    vm.load_from_yaml_config("test_venues_config.yaml")
+    vm = VenueManager.from_config(
+        {"data_dir": f"{STRESS_DATA}/venues", "config_file": "test_venues_config.yaml"},
+        geography_context(levels=geography.levels),
+        geography=geography,
+    )
     return vm
 
 
 @pytest.fixture
 def hd(geography, population_manager, venue_manager):
-    distributor = HouseholdDistributor(
+    distributor = build_household_distributor(
+        {
+            "data_dir": f"{STRESS_DATA}/households",
+            "config_file": "test_households_config.yaml",
+            "data_file": "households.csv",
+        },
         geography=geography,
         population=population_manager,
         venue_manager=venue_manager,
-        data_dir=f"{STRESS_DATA}/households",
-        config_file="test_households_config.yaml",
     )
     distributor.load_household_data("households.csv")
     return distributor

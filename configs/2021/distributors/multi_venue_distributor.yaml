@@ -41,6 +41,7 @@ venue_type_config:
   gym:
     count: 1  # Override default count for gym
     participation_filter:
+      # One path, or a list stacked into one table (same columns; each row_filters key in one row only)
       data_file: "${data_root}/population/leisure_participation/gym_attendance.csv"
       # Attributes to match against CSV rows
       row_filters:

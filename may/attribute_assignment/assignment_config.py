@@ -15,9 +15,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from functools import lru_cache
 from may.residence.composition_pattern import CompositionPattern
-from may.attribute_assignment.strategies import validate_assignment_config
-from may.utils import path_resolver as pr
-from may.utils.yaml_loader import load_yaml
+from may.attribute_assignment.strategies import (
+    raise_on_invalid_assignment,
+    validate_assignment_config,
+)
+from may.geography.geography import check_geo_level
+from may.preflight.config_reader import FAILED
+from may.preflight.config_stage import ConfigError, ConfigStage
+from may.preflight.report import PreflightReport
 
 logger = logging.getLogger("may.attribute_assignment.config")
 
@@ -350,21 +355,116 @@ def _extract_role_dependencies(assignment: Dict[str, Any]) -> List[str]:
     return deps
 
 
-class AttributeAssignmentConfig:
+def role_dependency_problems(rules) -> List[str]:
     """
-    Configuration loader for attribute assignment.
+    Unorderable cross-role references in one structure, as messages.
+
+    `rules` is `(role, dependencies)` pairs, `role` a name or list of names. Every
+    dependency must name a role defined in this structure (else it is a typo), and
+    the role-level dependency graph must be acyclic (else no assignment order can
+    satisfy it). A role defined here that simply has no member in a given household
+    is fine: that is handled quietly at assignment time, not a structural error.
+    """
+    def role_names(role):
+        return [name for name in (role if isinstance(role, list) else [role]) if name is not None]
+
+    defined_roles = set()
+    for role, _ in rules:
+        defined_roles.update(role_names(role))
+
+    problems = []
+    edges = defaultdict(set)
+    for role, dependencies in rules:
+        for dependency in dependencies:
+            if dependency not in defined_roles:
+                problems.append(
+                    f"rule for role {role!r} references undefined role {dependency!r}. "
+                    f"A cross-role reference (inherit_from/partner_role/exclude) must "
+                    f"name a role defined in this structure."
+                )
+                continue
+            for name in role_names(role):
+                if name != dependency:
+                    edges[name].add(dependency)
+
+    cycle = _dependency_cycle(defined_roles, edges)
+    if cycle:
+        problems.append(
+            f"cross-role references form a cycle ({' -> '.join(cycle)}); no assignment "
+            f"order can satisfy them."
+        )
+    return problems
+
+
+def _dependency_cycle(roles: set, edges: Dict[str, set]) -> Optional[List[str]]:
+    """One cycle in the role dependency graph, as a closed path, or `None`."""
+    unvisited, in_progress, finished = 0, 1, 2
+    state = {role: unvisited for role in roles}
+    path: List[str] = []
+
+    def visit(role: str) -> Optional[List[str]]:
+        state[role] = in_progress
+        path.append(role)
+        for dependency in sorted(edges.get(role, ())):
+            if state[dependency] == in_progress:
+                return path[path.index(dependency):] + [dependency]
+            if state[dependency] == unvisited:
+                cycle = visit(dependency)
+                if cycle:
+                    return cycle
+        path.pop()
+        state[role] = finished
+        return None
+
+    for role in sorted(roles):
+        if state[role] == unvisited:
+            cycle = visit(role)
+            if cycle:
+                return cycle
+    return None
+
+
+class AttributeAssignmentError(Exception):
+    """Raised when assignment can't complete on the given data/config. Mirrors
+    PopulationError/VenueError/HouseholdError: every eligible person is assigned
+    on complete data, or the build fails loud. A person left unassigned for any
+    reason (strategy failure, unclassifiable residence, no matching role, no
+    value) aborts the run."""
+
+
+class AttributeConfigError(ConfigError, AttributeAssignmentError):
+    """An attribute config cannot be used; the message lists every problem."""
+
+
+@dataclass(frozen=True)
+class ParsedAttributeConfig:
+    """An attribute config that passed every check: its mapping and where it was found."""
+    config_mapping: Dict[str, Any]
+    config_path: str
+
+
+class AttributeAssignmentConfig(ConfigStage):
+    """
+    Configuration for attribute assignment.
 
     Simplified configuration system:
     - Roles map to subsets
     - Structures use matching_rules
     - Assignment rules organized by structure
+
+    A timeline step stage: its config is an attribute YAML path; the parsed result is
+    the loaded mapping plus the found path.
     """
 
-    def __init__(self, config_path: Path):
-        """Load configuration from YAML."""
-        self.config_path = Path(pr.resolve(str(config_path)))
+    display_name = "Attribute"
+    config_error = AttributeConfigError
+    config_is_file = True
 
-        self.raw_config = load_yaml(self.config_path)
+    def __init__(self, config_mapping: Dict[str, Any], config_path):
+        """Build from a loaded mapping; `config_path` is only named in messages and logs."""
+        self.config_path = Path(config_path)
+
+        self.raw_config = config_mapping
 
         # Parse sections
         self.attributes = self._parse_attributes()
@@ -565,7 +665,7 @@ class AttributeAssignmentConfig:
             for i, rule_data in enumerate(struct_rules_data.get("rules", [])):
                 assignment_data = rule_data.get("assignment", {})
                 # Fail loudly on keys no strategy reads (dead config / typos).
-                validate_assignment_config(
+                raise_on_invalid_assignment(
                     assignment_data,
                     where=f"{self.config_path.name}: assignment_rules."
                     f"{structure_name}.rules[{i}]",
@@ -590,7 +690,12 @@ class AttributeAssignmentConfig:
 
             # Ordering failures fail loud at load: a reference to an undefined role
             # is a typo, a cycle is genuinely unorderable.
-            self._validate_role_dependencies(structure_name, rules)
+            for message in role_dependency_problems(
+                [(rule.role, rule.dependencies) for rule in rules]
+            ):
+                raise ValueError(
+                    f"{self.config_path.name}: assignment_rules.{structure_name}: {message}"
+                )
 
             structure_rules[structure_name] = StructureAssignmentRules(
                 structure_name=structure_name,
@@ -600,76 +705,11 @@ class AttributeAssignmentConfig:
 
         return structure_rules
 
-    def _validate_role_dependencies(
-        self, structure_name: str, rules: List[AssignmentRule]
-    ) -> None:
-        """
-        Reject unorderable cross-role references in one structure.
-
-        Every dependency derived by `_extract_role_dependencies` must name a role
-        defined in this structure (else it is a typo), and the role-level
-        dependency graph must be acyclic (else no assignment order can satisfy it).
-        A role defined here that simply has no member in a given household is fine
-        — that is handled quietly at assignment time, not a structural error.
-        """
-        defined_roles = set()
-        for rule in rules:
-            roles = rule.role if isinstance(rule.role, list) else [rule.role]
-            defined_roles.update(r for r in roles if r is not None)
-
-        # Build role -> {roles it must follow}, validating each reference exists.
-        edges = defaultdict(set)
-        for rule in rules:
-            roles = rule.role if isinstance(rule.role, list) else [rule.role]
-            for dep in rule.dependencies:
-                if dep not in defined_roles:
-                    raise ValueError(
-                        f"{self.config_path.name}: assignment_rules.{structure_name}: "
-                        f"rule for role {rule.role!r} references undefined role "
-                        f"{dep!r}. A cross-role reference "
-                        f"(inherit_from/partner_role/exclude) must name a role "
-                        f"defined in this structure."
-                    )
-                for role in roles:
-                    if role is not None and role != dep:
-                        edges[role].add(dep)
-
-        self._raise_on_dependency_cycle(structure_name, defined_roles, edges)
-
-    def _raise_on_dependency_cycle(
-        self, structure_name: str, roles: set, edges: Dict[str, set]
-    ) -> None:
-        """Raise if the role dependency graph has a cycle."""
-        WHITE, GRAY, BLACK = 0, 1, 2
-        color = {role: WHITE for role in roles}
-        path: List[str] = []
-
-        def visit(role: str) -> None:
-            color[role] = GRAY
-            path.append(role)
-            for dep in edges.get(role, ()):
-                if color[dep] == GRAY:
-                    cycle = path[path.index(dep) :] + [dep]
-                    raise ValueError(
-                        f"{self.config_path.name}: assignment_rules."
-                        f"{structure_name}: cross-role references form a cycle "
-                        f"({' -> '.join(cycle)}); no assignment order can satisfy "
-                        f"them."
-                    )
-                if color[dep] == WHITE:
-                    visit(dep)
-            path.pop()
-            color[role] = BLACK
-
-        for role in roles:
-            if color[role] == WHITE:
-                visit(role)
-
     def _parse_venue_assignment_rules(self) -> List[Dict[str, Any]]:
         """Parse venue assignment rules."""
         rules = self.raw_config.get("venue_assignment_rules", [])
         for i, rule in enumerate(rules):
-            validate_assignment_config(
+            raise_on_invalid_assignment(
                 (rule or {}).get("assignment", {}),
                 where=f"{self.config_path.name}: venue_assignment_rules[{i}]",
             )
@@ -950,6 +990,222 @@ class AttributeAssignmentConfig:
         return person_rules.rules[0]
 
     @classmethod
-    def from_yaml(cls, config_path: Path) -> "AttributeAssignmentConfig":
-        """Load configuration from YAML file."""
-        return cls(config_path)
+    def parse(cls, reader, context):
+        """The checked mapping, whole-number names written back as text, and the found path."""
+        _check_config(reader, context)
+        return ParsedAttributeConfig(reader.value(), reader.found_path)
+
+    @classmethod
+    def build(cls, parsed, **live):
+        """The config from its parsed mapping; reads no file."""
+        return cls(parsed.config_mapping, parsed.config_path)
+
+    def assign_attributes(self, world):
+        """Assign this config's attributes to everyone in `world`."""
+        world.assign_attributes(self)
+
+
+ASSIGNMENT_LEVELS = ("person", "person_by_residence")
+DATA_SOURCE_TYPES = ("csv_lookup", "constant")
+# Kept in step with `DataSourceManager._CSV_FORMATS`, which owns the format classes.
+CSV_FORMATS = (
+    "geo_distribution", "diversity", "pair", "multi_key", "origin_destination_matrix", "gu_sampler",
+)
+
+
+RETIRED_ATTRIBUTE_BLOCK = (
+    "the top-level 'attribute:' block is retired. Declare the produced attribute(s) "
+    "as an 'attributes:' list and step config under 'step:'."
+)
+ATTRIBUTES_EXAMPLE = "a list of the produced attribute(s), e.g. `attributes:\\n  - name: ethnicity`"
+
+
+def _check_config(reader, context):
+    """Every check an attribute YAML gets before its data is loaded."""
+    if "attribute" in reader.keys():
+        reader.problem(RETIRED_ATTRIBUTE_BLOCK, at="attribute")
+    _check_attributes(reader)
+    step = reader.section("step", default={})
+    step.one_of("assignment_level", ASSIGNMENT_LEVELS, default="person_by_residence")
+    _check_names(reader.items("required_attributes", default=None))
+    source_names = _check_data_sources(reader, context)
+    _check_assignment_rules(reader, source_names)
+    venue_rules = reader.items("venue_assignment_rules", default=None)
+    for rule in [] if venue_rules is None or venue_rules is FAILED else venue_rules:
+        _forward(rule, _assignment_problems(rule, source_names))
+    _check_household_matching(reader)
+
+
+def _check_household_matching(reader):
+    """`roles` and `household_structures` are mappings of mappings; each structure's
+    `matching_rules` a list of mappings."""
+    reader.entries("roles", default={})
+    structure_readers = reader.entries("household_structures", default={})
+    for structure in [] if structure_readers is FAILED else structure_readers.values():
+        structure.items("matching_rules", default=None)
+
+
+def _check_attributes(reader):
+    attribute_readers = reader.items("attributes", give=ATTRIBUTES_EXAMPLE)
+    if attribute_readers is FAILED:
+        return
+    if reader.value("attributes") == []:
+        reader.problem(f"is empty; give {ATTRIBUTES_EXAMPLE}", at="attributes")
+    _check_names(attribute_readers)
+
+
+def _check_names(entry_readers):
+    """Each entry of a list read by `items` carries a `name`."""
+    if entry_readers is None or entry_readers is FAILED:
+        return
+    for entry in entry_readers:
+        entry.name("name", give="an attribute name")
+
+
+def _check_data_sources(reader, context):
+    """Each source's type, format and files; the declared source names (`None` if unreadable)."""
+    source_readers = reader.entries("data_sources", default={})
+    if source_readers is FAILED:
+        # The names rules refer to are unknown, so references go unchecked.
+        return None
+    for source in source_readers.values():
+        source_type = source.one_of("type", DATA_SOURCE_TYPES, default="csv_lookup")
+        if source_type is FAILED or source_type == "constant":
+            continue
+        source.one_of("format", CSV_FORMATS, give=f"an explicit format, one of {', '.join(sorted(CSV_FORMATS))}")
+        file_readers = source.items("files", default=None)
+        for file_reader in [] if file_readers is None or file_readers is FAILED else file_readers:
+            _check_data_file(file_reader, context)
+    return {str(name) for name in reader.value("data_sources", {})}
+
+
+def _check_data_file(file_reader, context):
+    """A data file exists (not opened) and the geo levels it names are known."""
+    path = file_reader.path("path", give="a data file path")
+    if path == "":
+        file_reader.problem("must not be empty; give a data file path", at="path")
+    elif path is not FAILED and not Path(path).exists():
+        file_reader.problem(f"data file not found: {path}", at="path")
+    check_geo_level(file_reader, "destination_level", context)
+    if isinstance(file_reader.value("geographical_unit_column"), dict):
+        check_geo_level(file_reader.section("geographical_unit_column"), "level", context)
+    key_columns = file_reader.value("key_columns")
+    if isinstance(key_columns, dict):
+        columns_reader = file_reader.section("key_columns")
+        for column, column_config in key_columns.items():
+            if isinstance(column_config, dict):
+                check_geo_level(columns_reader.section(column), "level", context)
+
+
+def _check_assignment_rules(reader, source_names):
+    """Each structure's rule assignments, then whether its cross-role references can be ordered."""
+    structure_readers = reader.entries("assignment_rules", default={})
+    if structure_readers is FAILED:
+        return
+    for structure in structure_readers.values():
+        rule_readers = structure.items("rules", default=None)
+        if rule_readers is None or rule_readers is FAILED:
+            continue
+        rules_readable = True
+        for rule in rule_readers:
+            problems = _assignment_problems(rule, source_names)
+            _check_role_references(rule.value(), problems)
+            _forward(rule, problems)
+            rules_readable = rules_readable and not problems.has_problems
+        # A malformed assignment has no dependable references, so ordering is not
+        # checked on top of it.
+        if not rules_readable:
+            continue
+        role_dependencies = [
+            (rule.value("role"), set(_extract_role_dependencies(rule.value("assignment", {}))))
+            for rule in rule_readers
+        ]
+        for message in role_dependency_problems(role_dependencies):
+            structure.problem(message)
+
+
+def _forward(rule_reader, problems):
+    """Record `problems`, keyed from the rule, at the rule's place in the config."""
+    for finding in problems.problems:
+        rule_reader.problem(finding.message, at=finding.key)
+
+
+def _check_role_name(key, name, report):
+    """A role reference must be a name; a list or mapping cannot be ordered or looked up."""
+    if name is not None and not isinstance(name, str):
+        report.problem(key, f"must be a role name; got {name!r}")
+
+
+def _check_role_references(rule, report):
+    """The rule's `role` and every role its assignment reads are names (or a list of names).
+
+    Keys are from the rule."""
+    role = rule.get("role")
+    if isinstance(role, list):
+        for position, name in enumerate(role, start=1):
+            _check_role_name(f"role[{position}]", name, report)
+    else:
+        _check_role_name("role", role, report)
+    assignment = rule.get("assignment")
+    if not isinstance(assignment, dict):
+        return
+    key = "assignment"
+    _check_role_name(f"{key}.partner_role", assignment.get("partner_role"), report)
+    inherit_from = assignment.get("inherit_from")
+    if isinstance(inherit_from, dict):
+        _check_role_name(f"{key}.inherit_from.role", inherit_from.get("role"), report)
+        roles = inherit_from.get("roles")
+        if isinstance(roles, list):
+            for position, name in enumerate(roles, start=1):
+                _check_role_name(f"{key}.inherit_from.roles[{position}]", name, report)
+        elif "roles" in inherit_from:
+            report.problem(f"{key}.inherit_from.roles", f"must be a list of role names; got {roles!r}")
+    logic = assignment.get("logic")
+    for position, entry in enumerate(logic if isinstance(logic, list) else [], start=1):
+        then = entry.get("then") if isinstance(entry, dict) else None
+        exclude = then.get("exclude") if isinstance(then, dict) else None
+        if isinstance(exclude, list):
+            for exclude_position, reference in enumerate(exclude, start=1):
+                if not isinstance(reference, str):
+                    report.problem(f"{key}.logic[{position}].then.exclude[{exclude_position}]", (
+                        f"must be a 'role.attribute' reference; got {reference!r}"
+                    ))
+        elif exclude is not None:
+            report.problem(f"{key}.logic[{position}].then.exclude", (
+                f"must be a list of 'role.attribute' references; got {exclude!r}"
+            ))
+
+
+def _source_references(rule):
+    """Every source reference in a rule's assignment as (block reader, block key): its
+    `data_source` and `marginal_data_source`, and each `logic[].then.data_source`."""
+    assignment = rule.section("assignment")
+    references = [
+        (assignment, block_key)
+        for block_key in ("data_source", "marginal_data_source") if block_key in assignment.keys()
+    ]
+    logic_readers = assignment.items("logic", default=None)
+    for entry in [] if logic_readers is None or logic_readers is FAILED else logic_readers:
+        if isinstance(entry.value("then"), dict) and "data_source" in entry.value("then"):
+            references.append((entry.section("then"), "data_source"))
+    return references
+
+
+def _assignment_problems(rule, source_names):
+    """Problems in one rule's assignment block, keyed from the rule, and that each source
+    reference names a declared data source; a whole-number source name is read as text."""
+    report = PreflightReport()
+    key = "assignment"
+    validate_assignment_config(rule.value(key, {}), report, key)
+    if report.has_problems or source_names is None:
+        return report
+    for block, block_key in _source_references(rule):
+        source_name = block.name(block_key, give="a data source name")
+        if source_name is not FAILED and source_name not in source_names:
+            block.problem(f"unknown data source {source_name!r}; declared: {sorted(source_names)}", at=block_key)
+    return report
+
+
+def _mappings_in(value):
+    """The mappings in a list, skipping anything else; nothing when not a list."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []

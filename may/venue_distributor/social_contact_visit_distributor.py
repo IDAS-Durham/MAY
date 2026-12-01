@@ -11,9 +11,13 @@ The activity allows disease modeling to track visits to contacts' homes.
 import logging
 from pathlib import Path
 from typing import Dict, Any
-from may.utils.yaml_loader import load_yaml
+from may.preflight.config_reader import FAILED, all_or_failed
+from may.venue_distributor.distributor_settings import single_values
 
 logger = logging.getLogger(__name__)
+
+# The conditions `_check_eligibility` applies; a filter with none of them passes everyone.
+FILTER_CONDITIONS = ("values", "min", "max")
 
 
 class SocialContactVisitDistributor:
@@ -28,43 +32,69 @@ class SocialContactVisitDistributor:
     not by direct venue allocation.
     """
 
-    def __init__(self, config_file: str = None, config_dict: Dict = None):
+    @classmethod
+    def parse(cls, reader, context):
+        """Its own schema, recorded through `reader`; it shares no checks with `BaseDistributor`,
+        so its resolved config holds only its own keys."""
+        source_property_key = reader.section("source", default={}).name(
+            "property_key", default="social_contacts", give="the person property holding contact ids"
+        )
+        max_contacts = reader.whole_number("max_contacts", default=None)
+        if max_contacts not in (None, FAILED) and max_contacts < 1:
+            reader.problem(f"must be a whole number, 1 or more; got {max_contacts!r}", at="max_contacts")
+            max_contacts = FAILED
+        settings = dict(
+            activity_map_key=reader.name(
+                "activity_map_key", default="visit_social_contact", give="the activity visits are registered under"
+            ),
+            activity_type=reader.name("activity_type", default="household", give="the venue type visited"),
+            source_property_key=source_property_key,
+            subset_key=reader.name("subset_key", default="visitor", give="the venue subset visitors join"),
+            max_contacts=max_contacts,
+            global_filters=cls._parse_global_filters(reader.section("eligibility", default={})),
+        )
+        return all_or_failed(settings)
+
+    @staticmethod
+    def _parse_global_filters(eligibility):
+        """`eligibility.global_filters` as a tuple of rules, each with every condition key present."""
+        filter_readers = eligibility.items("global_filters", default=None)
+        if filter_readers is FAILED:
+            return FAILED
+        rules = []
+        for rule in filter_readers or ():
+            attribute = rule.name("attribute", give="the attribute the filter reads")
+            if attribute is not FAILED and not any(condition in rule.keys() for condition in FILTER_CONDITIONS):
+                rule.problem(f"sets none of {list(FILTER_CONDITIONS)}, so it filters nobody out")
+                attribute = FAILED
+            resolved_rule = dict(
+                attribute=attribute,
+                values=single_values(rule, "values", instead="remove the filter"),
+                min=rule.number("min", default=None, give="the lowest value that passes"),
+                max=rule.number("max", default=None, give="the highest value that passes"),
+            )
+            rules.append(all_or_failed(resolved_rule))
+        return all_or_failed(tuple(rules))
+
+    def __init__(self, config: Dict, config_path=None):
         """
-        Initialize SocialContactVisitDistributor.
+        Initialise SocialContactVisitDistributor from its resolved config; reads no file.
 
         Args:
-            config_file: Path to YAML config file
-            config_dict: Dictionary config (alternative to file)
+            config: The resolved config, see `parse`
+            config_path: Where the config file was found
         """
-        # Load config
-        if config_file:
-            self.config = load_yaml(config_file)
-            self.config_path = Path(config_file)
-        elif config_dict:
-            self.config = config_dict
-            self.config_path = None
-        else:
-            raise ValueError("Must provide either config_file or config_dict")
+        self.config = config
+        self.config_path = Path(config_path) if config_path is not None else None
 
-        # Core configuration
-        self.activity_map_key = self.config.get(
-            "activity_map_key", "visit_social_contact"
-        )
-        self.activity_type = self.config.get("activity_type", "household")
-
-        # Source configuration - where to find social contacts
-        source_config = self.config.get("source", {})
-        self.source_property_key = source_config.get("property_key", "social_contacts")
-
-        # Subset configuration - which subset to add visitors to
-        self.subset_key = self.config.get("subset_key", "visitor")
-
-        # Optional limits
-        self.max_contacts = self.config.get("max_contacts", None)
-
-        # Eligibility filters
-        self.eligibility = self.config.get("eligibility", {})
-        self.global_filters = self.eligibility.get("global_filters", [])
+        self.activity_map_key = config["activity_map_key"]
+        self.activity_type = config["activity_type"]
+        # Where to find social contacts
+        self.source_property_key = config["source_property_key"]
+        # Which subset to add visitors to
+        self.subset_key = config["subset_key"]
+        self.max_contacts = config["max_contacts"]
+        self.global_filters = config["global_filters"]
 
         # Statistics
         self.stats = {
@@ -92,7 +122,7 @@ class SocialContactVisitDistributor:
             True if person passes all filters
         """
         for filter_config in self.global_filters:
-            attribute = filter_config.get("attribute", "")
+            attribute = filter_config["attribute"]
 
             # Get attribute value (support nested attributes)
             if attribute.startswith("properties."):
@@ -104,15 +134,15 @@ class SocialContactVisitDistributor:
                 continue
 
             # Check filter conditions
-            if "values" in filter_config:
+            if filter_config["values"] is not None:
                 if value not in filter_config["values"]:
                     return False
 
-            if "min" in filter_config:
+            if filter_config["min"] is not None:
                 if value is None or value < filter_config["min"]:
                     return False
 
-            if "max" in filter_config:
+            if filter_config["max"] is not None:
                 if value is None or value > filter_config["max"]:
                     return False
 

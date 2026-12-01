@@ -176,7 +176,7 @@ eligibility:
         "Mixed": ["male", "female"]     # Mixed schools accept all
         "Boys": ["male"]                 # Boys schools only accept males
         "Girls": ["female"]              # Girls schools only accept females
-        "": ["male", "female"]           # Empty = assume Mixed
+        "": ["male", "female"]           # No Gender value: accept all
 
       # Case sensitivity
       case_sensitive: false

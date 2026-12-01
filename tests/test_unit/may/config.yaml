@@ -54,21 +54,7 @@ households:
   # Configuration file for age categories and demotion rules
   config_file: "yaml/households/households_config.yaml"
 
-  # ALLOCATION MODE (choose one)
-
-  # Option 1: Unified strategy (RECOMMENDED - controls everything in one place)
-  #   - Defines both household AND venue allocations in order
-  #   - File: data/households/allocation_strategy.yaml
-  strategy_file: "yaml/households/allocation_strategy.yaml"
-
-  # Option 2: Multi-round households only (household rounds, no venue integration)
-  #   - Only household allocation rounds
-  #   - File: data/households/allocation_rounds.yaml
-  #   - Set strategy_file to null to use this
-  # rounds_file: "allocation_rounds.yaml"
-
-  # Option 3: Single-pass allocation (original simple mode)
-  #   - Set both strategy_file and rounds_file to null
+  # The allocation strategy is the timeline's `residence_allocation` step `config:`.
 
 
 # EXAMPLES

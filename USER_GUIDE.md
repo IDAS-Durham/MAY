@@ -761,6 +761,7 @@ Field reference:
 | Key | What it does |
 |---|---|
 | `distributor_type` | Must be `"route"`. |
+| `legs_table` | Required unless `pool_rule` is set. The routing table: one path, or a list of paths stacked into one table (same columns; each `(origin_mgu, dest_mgu, mode_class, leg_idx)` in one file only). |
 | `leg_venue_type` | Venue type materialised once per `line_id`. Must be a venue type the world knows (e.g. `train_line`, `tube_line`, `bus_line`). The line venue is attached to a rider's residence MGU purely for stable HDF5 partitioning, so its `geo_unit` is not the line's location. |
 | `leg_subset_key` | Subset every rider is added to on each leg venue (e.g. `rider`). |
 | `origin_source` / `destination_source` | Recipe to derive the O/D key. `type: ancestor` reads a unit (`from: geographical_unit` or `from: properties.<name>`) and rolls it up to `level`. `type: property` uses a raw property string. |
@@ -1104,3 +1105,164 @@ Then ensure all CSVs under `data/` reflect 2021 inputs (see §6.3) and run:
 ```bash
 python create_world.py --config configs/2021/config.yaml --filename england_2021.h5
 ```
+
+---
+
+## 11. Config checks: what changed
+
+Every config block and step file is now checked once, before the build, by the same
+rules. If your configs passed before, they almost certainly still pass; the changes
+below are in what counts as a mistake and how mistakes are reported. All shipped
+configs under `configs/` pass.
+
+### 11.1 One mistake, one finding
+
+A key with the wrong kind of value is now reported once, and the checks that depend
+on it are skipped. Before, a blank `households:` block gave three `not set` findings
+(one per missing key); now it gives one:
+
+```text
+before:  households.data_dir: not set; there is no default
+         households.config_file: not set; there is no default
+         households.data_file: not set; there is no default
+after:   households: left blank; give a value
+```
+
+### 11.2 A blank key is always a mistake
+
+A key written with nothing after it (`venue_types:`, `settings:`, `column_policy:`,
+`rules_file:`, a serialisation section, a top-level block such as `households:`)
+used to be read as "use the default" in some places. It is now always a problem.
+Remove the key to get the default. The message says which applies:
+
+```text
+optional key:  geography.data_dir: left blank; give a value, or remove the key to use the default
+required key:  geography.levels: left blank; give a list of level names
+```
+
+### 11.3 Whole numbers are read as text where a name or path is expected
+
+A name, path or level written as a whole number (`venue_type: 2021`,
+`filename: 1911`, a venue type or column named `1`) is now read as the text
+`"2021"` rather than rejected. Decimals and `true`/`false` are still rejected, with
+a hint to put them in quotes.
+
+### 11.4 Standard wording
+
+Wrong-type and unknown-value messages now use one form everywhere:
+
+```text
+before:  geography.filter: must be a mapping; got sequence (list)
+after:   geography.filter: must be a mapping; got a list
+
+before:  geography.levels: must be a list of level names; got 'SGU'
+after:   geography.levels: must be a list; got text 'SGU'
+```
+
+An empty list where a list of names is needed (e.g. `venue_types: []`) is reported
+as empty.
+
+### 11.5 List positions count from 1
+
+Every `[n]` in a finding counts from 1, matching how you count lines in the YAML.
+Serialisation lists used to count from 0:
+
+```text
+before:  serialization.config_file (…/serialization_config.yaml): population.properties[1]: must be a name; got None
+after:   serialization.config_file (…/serialization_config.yaml): population.properties[2]: left blank; give a name
+```
+
+### 11.6 Timeline findings are keyed at the step's `type` or `config`
+
+```text
+before:  timeline.steps[4] (${config_root}/distributors/school_distributor.yaml): eligibility: must be a mapping; got scalar (int)
+after:   timeline.steps[4].config (…/distributors/school_distributor.yaml): eligibility: must be a mapping; got a whole number 5
+
+before:  timeline.steps[4] (${config_root}/distributors/nope.yaml): config: not found; tried …/distributors/nope.yaml
+after:   timeline.steps[4].config: not found; tried …/distributors/nope.yaml
+
+before:  timeline.steps[4] (…): type: unknown step type 'distribtor'; expected one of ['attribute', …]
+after:   timeline.steps[4].type: must be one of attribute, child_creator, distributor, residence_allocation; got text 'distribtor'
+```
+
+The file shown is the one actually found, not the path as written. Steps of a
+disabled timeline (`enabled: false`) are still checked.
+
+### 11.7 Error headers
+
+When a build stops on a bad config, the header now has one form for every part of
+the world and no longer names the file (the findings below it do):
+
+```text
+before:  Geography config has 2 problem(s):
+         Distributor config configs/2021/distributors/school_distributor.yaml cannot be used.
+after:   Geography config cannot be used: 2 problems.
+         Distributor config cannot be used: 1 problem.
+```
+
+### 11.8 Other changes
+
+- **`households.strategy_file` is gone.** The `residence_allocation` step's
+  `config:` is the one place that names the allocation strategy. A leftover
+  `strategy_file` key is ignored; delete it.
+- **Geo levels in step files are checked before the build.** A distributor,
+  attribute or allocation-strategy file naming a level that is not in
+  `geography.levels` is now a preflight problem, not a mid-build crash.
+- **Findings are logged once, at WARNING.** Preflight logs the combined report once,
+  before the build. Households warnings (e.g. `rules_file` not set) used to be
+  logged at INFO.
+- **Child creator `member_filters:`** left blank is now a problem.
+- **Households `demotion` block is checked before the build.** `demotion` and its
+  `enabled` (true/false), `max_attempts` and `min_household_size` (whole numbers)
+  must be set. A missing, blank or wrong-type value used to pass preflight and then
+  crash the build at the first household round. `priority` and `validation_rules`
+  stay optional; a blank `priority:` still means no priorities.
+
+### 11.9 Distributor settings: one default each, more keys checked
+
+The shared distributor sections (`settings`, `venue_selection`, `allocation`,
+`eligibility`, `validation`, and single_venue's `fallback`) are read once, before the
+build, with one default per key. Where two parts of the code used to disagree on a
+default, the one below now applies everywhere, so a config that leaves the key out
+may place people differently:
+
+| Key left out                    | Now                 | Before, in some code paths               |
+|---------------------------------|---------------------|------------------------------------------|
+| `venue_selection.search_limits` | `[count × 4]`       | `[20]`                                   |
+| `venue_selection.consider_by`   | `count`             | none, so the wider search tiers were skipped |
+| `venue_selection.max_distance`  | `10`                | none, so `relax_distance` did not widen it |
+
+Keys that used to pass preflight unchecked are now checked, and a wrong kind of value
+is a problem: filter `min`/`max`/`value`/`values`; `eligibility.exclude` (only
+`households` is allowed); `require_unassigned`; priority group keys;
+`required_person_attributes`; match attribute venue rules; special-case
+`condition.filters`; single_venue's `allocation` choices; `fallback.relax_params`.
+An empty `search_limits: []` is a problem.
+
+A filter bound written as `null` (`min: null`) means no bound.
+
+### 11.10 One bad list item hides the checks that need the whole list
+
+When an item in a list is wrong, the checks that need the whole list are skipped
+until it is fixed. Fix the reported item and run again: more findings may then
+appear. This applies to timeline per-step checks, multi_venue `venue_type_config`,
+`venue_manager` per venue type, `global_filters` and `member_filters` per filter,
+`match_by`, priority `groups`, attribute assignment per item and serialisation
+`properties`.
+
+### 11.11 More distributor keys checked
+
+Every distributor type is now read in full before the build. Keys that used to pass
+preflight unchecked are now a problem if they hold the wrong kind of value:
+
+- **Must be a name** (not a list or mapping): single_venue `activity_map_key`,
+  `subset_key`, `activity_type`; property_matching `subset_key`, `activity_type`;
+  resident_linked `resident_subset`, `activity_map_key`, `subset_key`; multi_venue
+  `subset_key`; route `leg_subset_key`, `class_filter`.
+- **Must be set:** `match_by[n].source` and `match_by[n].target`; multi_venue
+  participation `row_filters[n].csv_column` and `row_filters[n].person_attribute`.
+- **social_contact_visit filters:** `min` and `max` must be numbers, `values` a list.
+- **multi_venue:** `venue_type_config.<type>.count` must be a whole number.
+- **route:** `leg_metadata`, `class_map` and `on_miss.set` must be mappings,
+  `require_properties` a list, and `origin_source.from` and `destination_source.from`
+  text. A blank `on_miss:` is a problem (see 11.2).

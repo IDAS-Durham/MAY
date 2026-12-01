@@ -70,7 +70,7 @@ from may.venue_distributor.venue_distributor import VenueDistributor
 from may.venue_distributor.property_matching_distributor import PropertyMatchingDistributor
 from may.venue_distributor.multi_venue_distributor import MultiVenueDistributor
 from may.venue_distributor.resident_linked_distributor import ResidentLinkedDistributor
-from may.venue_distributor import distributor_from_yaml
+from tests.test_unit.may.venue_distributor.distributor_checks import build_distributor
 
 class MockVenue:
     def __init__(self, id, type, name, lat, lon):
@@ -156,7 +156,7 @@ def test_venue_distributor_exhaustion(test_config, mock_world):
     people[2].geographical_unit = p2_geo
 
     # Initialize directly via dictionary (simulating factory extraction from config)
-    distributor = VenueDistributor(config_dict=test_config["standard_distributor"])
+    distributor = build_distributor(test_config["standard_distributor"])
     distributor.allocate(world)
     
     # Assertions
@@ -197,7 +197,7 @@ def test_property_matching_distributor_routing(test_config, mock_world):
     # Ensure venue matches target_venue_type
     venues[0].type = "strict_building"
     
-    distributor = PropertyMatchingDistributor(config_dict=test_config["property_distributor"])
+    distributor = build_distributor(test_config["property_distributor"])
     distributor.allocate(world)
     
     # Validation
@@ -215,7 +215,7 @@ def test_multi_venue_distributor_exhaustion(test_config, mock_world):
     # People have residences before Leisure activities are assigned.
     people[0].residence = venues[0]
     
-    distributor = MultiVenueDistributor(config_dict=test_config["multi_venue_distributor"])
+    distributor = build_distributor(test_config["multi_venue_distributor"])
     distributor.allocate(world)
     
     # Both P1 and P2 should get assigned to Both venues! 
@@ -246,7 +246,7 @@ def test_resident_linked_distributor_exhaustion(test_config, mock_world):
     geo_unit = people[0].geographical_unit
     geo_unit.people = [people[1], people[2]]
     
-    distributor = ResidentLinkedDistributor(config_dict=test_config["resident_linked_distributor"])
+    distributor = build_distributor(test_config["resident_linked_distributor"])
     distributor.allocate(world)
     
     # Validation: P2 should be assigned as a 'visitor' to venues[0] ('care_home') because of dependency

@@ -13,6 +13,8 @@ from may.venue_distributor.probability import (
     probability_cache_key,
 )
 from may.venue_distributor.venue_distributor import VenueDistributor
+from may.venue_distributor import DistributorConfigError
+from tests.test_unit.may.venue_distributor.distributor_checks import build_distributor
 
 LEVELS = ["SGU", "MGU"]
 
@@ -84,7 +86,7 @@ def _load_geography(geo_dir):
 
 def test_stacks_multiple_files_into_one_lookup(prob_files):
     a, b = prob_files
-    d = VenueDistributor(config_dict=_config([str(a), str(b)]))
+    d = build_distributor(_config([str(a), str(b)]))
 
     (cached,) = d.probability_cache.values()
     assert cached["lookup"] == {"A001": 0.4, "A002": 0.5, "B001": 0.6, "B002": 0.7}
@@ -92,7 +94,7 @@ def test_stacks_multiple_files_into_one_lookup(prob_files):
 
 def test_single_string_path_still_works(prob_files):
     a, _ = prob_files
-    d = VenueDistributor(config_dict=_config(str(a)))
+    d = build_distributor(_config(str(a)))
 
     (cached,) = d.probability_cache.values()
     assert set(cached["lookup"]) == {"A001", "A002"}
@@ -102,23 +104,23 @@ def test_cache_key_is_shared_between_loader_and_filter(prob_files):
     """The two sites build the key independently; they must agree."""
     a, b = prob_files
     config = _config([str(a), str(b)])
-    d = VenueDistributor(config_dict=config)
+    d = build_distributor(config)
 
     group = config["eligibility"]["priority_allocation"]["groups"][0]
     assert probability_cache_key(group["probability_config"]) in d.probability_cache
 
 
-def test_retired_default_key_raises(prob_files):
+def test_retired_default_key_is_refused_before_build(prob_files):
     a, b = prob_files
-    with pytest.raises(ProbabilityConfigError, match="retired key"):
-        VenueDistributor(config_dict=_config([str(a), str(b)], default=0.35))
+    with pytest.raises(DistributorConfigError, match="probability_config.default: retired"):
+        build_distributor(_config([str(a), str(b)], default=0.35))
 
 
-def test_missing_file_raises(prob_files, tmp_path):
+def test_missing_file_is_refused_before_build(prob_files, tmp_path):
     a, _ = prob_files
     absent = tmp_path / "C_probabilities.csv"
-    with pytest.raises(StackedInputError, match="not found"):
-        VenueDistributor(config_dict=_config([str(a), str(absent)]))
+    with pytest.raises(DistributorConfigError, match="probability_config.file_path: not found"):
+        build_distributor(_config([str(a), str(absent)]))
 
 
 def test_column_mismatch_between_files_raises(prob_files, tmp_path):
@@ -126,7 +128,7 @@ def test_column_mismatch_between_files_raises(prob_files, tmp_path):
     odd = tmp_path / "odd.csv"
     _write_csv(odd, [("geo_unit", "prob_other"), ("C001", 0.1)])
     with pytest.raises(StackedInputError, match="column mismatch"):
-        VenueDistributor(config_dict=_config([str(a), str(odd)]))
+        build_distributor(_config([str(a), str(odd)]))
 
 
 def test_duplicate_geo_unit_across_files_raises(prob_files, tmp_path):
@@ -134,19 +136,19 @@ def test_duplicate_geo_unit_across_files_raises(prob_files, tmp_path):
     clash = tmp_path / "clash.csv"
     _write_csv(clash, [("geo_unit", "prob_uni_18_22"), ("A001", 0.9)])
     with pytest.raises(StackedInputError, match="already appear"):
-        VenueDistributor(config_dict=_config([str(a), str(clash)]))
+        build_distributor(_config([str(a), str(clash)]))
 
 
 def test_unknown_probability_column_raises(prob_files):
     a, b = prob_files
     with pytest.raises(ProbabilityConfigError, match="not found"):
-        VenueDistributor(config_dict=_config([str(a), str(b)],
-                                             probability_column="prob_typo"))
+        build_distributor(_config([str(a), str(b)],
+                                  probability_column="prob_typo"))
 
 
 def test_coverage_passes_when_all_nations_listed(prob_files, geo_dir):
     a, b = prob_files
-    d = VenueDistributor(config_dict=_config([str(a), str(b)]))
+    d = build_distributor(_config([str(a), str(b)]))
 
     d._check_probability_coverage(_World(_load_geography(geo_dir)))
 
@@ -154,7 +156,7 @@ def test_coverage_passes_when_all_nations_listed(prob_files, geo_dir):
 def test_coverage_fails_when_a_nation_is_forgotten(prob_files, geo_dir):
     """The bug this guards: geography has both nations, the file list has one."""
     a, _ = prob_files
-    d = VenueDistributor(config_dict=_config([str(a)]))
+    d = build_distributor(_config([str(a)]))
 
     with pytest.raises(ProbabilityConfigError) as exc:
         d._check_probability_coverage(_World(_load_geography(geo_dir)))
@@ -167,7 +169,7 @@ def test_coverage_fails_when_a_nation_is_forgotten(prob_files, geo_dir):
 def test_coverage_skipped_when_lookup_is_not_geography(prob_files, geo_dir):
     """Coverage is a claim about geography; a non-geo lookup key is exempt."""
     a, _ = prob_files
-    d = VenueDistributor(config_dict=_config([str(a)],
+    d = build_distributor(_config([str(a)],
                                              lookup_attribute="properties.tenure"))
 
     d._check_probability_coverage(_World(_load_geography(geo_dir)))
@@ -187,7 +189,7 @@ def test_filter_raises_on_a_geo_unit_with_no_row(prob_files):
     """Backstop behind the coverage check: never silently default."""
     a, b = prob_files
     config = _config([str(a), str(b)])
-    d = VenueDistributor(config_dict=config)
+    d = build_distributor(config)
     filtering, people = _filtering_for(d, ["A001", "Z999"])
     prob_config = config["eligibility"]["priority_allocation"]["groups"][0]["probability_config"]
 
@@ -201,7 +203,7 @@ def test_filter_selects_by_the_stacked_probabilities(prob_files):
     _write_csv(a, [("geo_unit", "prob_uni_18_22"), ("A001", 1.0), ("A002", 0.0)])
     _write_csv(b, [("geo_unit", "prob_uni_18_22"), ("B001", 1.0), ("B002", 0.0)])
     config = _config([str(a), str(b)])
-    d = VenueDistributor(config_dict=config)
+    d = build_distributor(config)
     filtering, people = _filtering_for(d, ["A001", "A002", "B001", "B002"])
     prob_config = config["eligibility"]["priority_allocation"]["groups"][0]["probability_config"]
 

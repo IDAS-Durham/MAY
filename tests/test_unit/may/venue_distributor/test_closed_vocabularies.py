@@ -10,11 +10,14 @@ import pytest
 import yaml
 
 from may.population.person import Person
-from may.venue_distributor import DISTRIBUTOR_TYPES, distributor_from_yaml
+from may.venue_distributor import DISTRIBUTOR_TYPES
 from may.venue_distributor._allocation import (
     FALLBACK_STRATEGIES, SELECT_VENUE_STRATEGIES, SPECIAL_CASE_STRATEGIES,
 )
 from may.venue_distributor.venue_distributor import VenueDistributor
+from tests.test_unit.may.venue_distributor.distributor_checks import from_config
+from may.venue_distributor import DistributorConfigError
+from tests.test_unit.may.venue_distributor.distributor_checks import build_distributor
 
 
 class _Venue:
@@ -33,19 +36,12 @@ def _write(tmp_path, config):
 # --- #8: distributor_type ---------------------------------------------------------
 
 
-def test_unknown_distributor_type_raises(tmp_path):
-    path = _write(tmp_path, {"distributor_type": "multivenue", "venue_type": "company"})
-
-    with pytest.raises(ValueError, match="Unknown distributor_type 'multivenue'"):
-        distributor_from_yaml(str(path))
-
-
 def test_error_lists_every_dispatched_type(tmp_path):
     """Six, counting the `single_venue` default that reaching deliberately is fine."""
     path = _write(tmp_path, {"distributor_type": "nonesuch", "venue_type": "company"})
 
     with pytest.raises(ValueError) as excinfo:
-        distributor_from_yaml(str(path))
+        from_config(str(path))
 
     assert len(DISTRIBUTOR_TYPES) == 6
     for name in DISTRIBUTOR_TYPES:
@@ -55,25 +51,23 @@ def test_error_lists_every_dispatched_type(tmp_path):
 def test_absent_distributor_type_still_means_single_venue(tmp_path):
     path = _write(tmp_path, {"venue_type": "company"})
 
-    assert type(distributor_from_yaml(str(path))) is VenueDistributor
+    assert type(from_config(str(path))) is VenueDistributor
 
 
 # --- #12: allocation.strategy -----------------------------------------------------
 
 
 def _selector(strategy):
-    d = VenueDistributor(config_dict={
+    d = build_distributor({
         "venue_type": "company",
         "allocation": {"strategy": strategy},
     })
     return d.allocation
 
 
-def test_unknown_allocation_strategy_raises():
-    venues = [_Venue("A", (0.0, 0.0)), _Venue("B", (1.0, 1.0))]
-
-    with pytest.raises(ValueError, match="is not available on this allocation path"):
-        _selector("clsest").select_venue(Person(age=30, sex="m"), venues, (0.0, 0.0))
+def test_unknown_allocation_strategy_is_refused_before_build():
+    with pytest.raises(DistributorConfigError, match="allocation.strategy: must be one of"):
+        _selector("clsest")
 
 
 def test_capacity_proportional_is_rejected_here_by_name():
@@ -113,79 +107,60 @@ def test_known_strategy_still_selects():
 # --- #14: special-case allocation rules -------------------------------------------
 
 
-def _special_case(rule):
-    d = VenueDistributor(config_dict={
-        "venue_type": "company",
-        "special_cases": {"enabled": True, "cases": [{"name": "c", "allocation_rule": rule}]},
-    })
-    return d.allocation
+def _special_case_build(rule):
+    return build_distributor({"venue_type": "company", "special_cases": [{"name": "c", "allocation_rule": rule}]})
 
 
-def test_unknown_special_case_strategy_raises():
-    case = {"name": "c", "allocation_rule": {"strategy": "nearest"}}
-
-    with pytest.raises(ValueError, match="Unknown special-case allocation strategy"):
-        _special_case(case["allocation_rule"]).allocate_special_case(
-            Person(age=30, sex="m"), case, []
-        )
+def test_unknown_special_case_strategy_is_refused_before_build():
+    with pytest.raises(DistributorConfigError, match=r"allocation_rule.strategy: must be one of"):
+        _special_case_build({"strategy": "nearest"})
 
     assert SPECIAL_CASE_STRATEGIES == {"closest", "random"}
 
 
-def test_setting_both_strategy_and_match_by_raises():
+def test_setting_both_strategy_and_match_by_is_refused_before_build():
     """The if/elif chain read one and dropped the other without a word."""
-    rule = {
-        "strategy": "closest",
-        "match_by": [{"source": "person.employer", "target": "venue.name"}],
-    }
-    case = {"name": "c", "allocation_rule": rule}
-
-    with pytest.raises(ValueError, match="sets both"):
-        _special_case(rule).allocate_special_case(Person(age=30, sex="m"), case, [])
+    with pytest.raises(DistributorConfigError, match="sets both"):
+        _special_case_build({
+            "strategy": "closest",
+            "match_by": [{"source": "person.employer", "target": "venue.name"}],
+        })
 
 
-def test_unknown_match_type_raises():
+def test_unknown_match_type_is_refused_before_build():
     """
     Guarding the comparison on `match_type == 'exact'` meant any other value compared
     nothing, so every venue satisfied the criterion and the person went to the first.
     """
-    rule = {"match_by": [{
-        "source": "person.employer", "target": "venue.name", "match_type": "fuzzy",
-    }]}
-    case = {"name": "c", "allocation_rule": rule}
-    person = Person(age=30, sex="m")
-    person.properties["employer"] = "HQ"
-
-    with pytest.raises(ValueError, match="Unknown match_by match_type 'fuzzy'"):
-        _special_case(rule).allocate_special_case(person, case, [_Venue("Branch")])
+    with pytest.raises(DistributorConfigError, match=r"match_by\[1\].match_type: must be one of"):
+        _special_case_build({"match_by": [{
+            "source": "person.employer", "target": "venue.name", "match_type": "fuzzy",
+        }]})
 
 
 def test_exact_match_still_matches_and_rejects():
-    rule = {"match_by": [{"source": "person.employer", "target": "venue.name"}]}
-    case = {"name": "c", "allocation_rule": rule}
+    match_by = ({"source": "person.employer", "target": "venue.name", "match_type": "exact"},)
     person = Person(age=30, sex="m")
     person.properties["employer"] = "HQ"
-    manager = _special_case(rule)
+    manager = _special_case_build({"match_by": list(match_by)}).allocation
 
-    assert manager._venue_matches_criteria(person, _Venue("HQ"), rule["match_by"])
-    assert not manager._venue_matches_criteria(person, _Venue("Branch"), rule["match_by"])
+    assert manager._venue_matches_criteria(person, _Venue("HQ"), match_by)
+    assert not manager._venue_matches_criteria(person, _Venue("Branch"), match_by)
 
 
 # --- #23: fallback.strategy -------------------------------------------------------
 
 
-def test_unknown_fallback_strategy_raises():
-    d = VenueDistributor(config_dict={
-        "venue_type": "company",
-        "fallback": {"strategy": "relax_evrything"},
-    })
-
-    with pytest.raises(ValueError, match="Unknown fallback.strategy"):
-        d.allocation.handle_fallbacks([Person(age=30, sex="m")], [], world=None)
+def test_unknown_fallback_strategy_is_refused_before_build():
+    with pytest.raises(DistributorConfigError, match="fallback.strategy: must be one of"):
+        build_distributor({
+            "venue_type": "company",
+            "fallback": {"strategy": "relax_evrything"},
+        })
 
 
 def test_skip_is_still_a_no_op():
-    d = VenueDistributor(config_dict={
+    d = build_distributor({
         "venue_type": "company",
         "fallback": {"strategy": "skip"},
     })

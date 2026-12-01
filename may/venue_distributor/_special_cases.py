@@ -15,7 +15,7 @@ class _SpecialCasesMixin:
         Handle special case allocations.
         Returns Tuple of (remaining_people, unallocated_special_case_people).
         """
-        special_cases = self.config.get("special_cases", [])
+        special_cases = self.owner.config["special_cases"]
         if not special_cases:
             return people, []
 
@@ -64,10 +64,10 @@ class _SpecialCasesMixin:
 
     def matches_special_case(self, person, case: Dict) -> bool:
         """Check if person matches special case condition."""
-        condition = case.get("condition", {})
+        condition = case["condition"]
+        required_type = condition["person_residence_type"]
 
-        if "person_residence_type" in condition:
-            required_type = condition["person_residence_type"]
+        if required_type is not None:
             res_venue = person.residence
             if (
                 res_venue is None
@@ -76,10 +76,8 @@ class _SpecialCasesMixin:
             ):
                 return False
 
-        if "filters" in condition:
-            filters = condition["filters"]
-            if not self.person_matches_filters(person, filters):
-                return False
+        if not self.person_matches_filters(person, condition["filters"]):
+            return False
 
         return True
 
@@ -87,22 +85,9 @@ class _SpecialCasesMixin:
         self, person, case: Dict, venues: List, venue_index: Dict = None
     ) -> bool:
         """Allocate person according to special case rule."""
-        rule = case.get("allocation_rule", {})
-        strategy = rule.get("strategy")
-        match_by = rule.get("match_by", [])
-
-        # The chain below reads `strategy` OR `match_by`, never both, so a rule
-        # setting both would have had its `match_by` dropped without a word.
-        if strategy and match_by:
-            raise ValueError(
-                f"Special-case allocation_rule {case.get('name', '')!r} sets both "
-                f"'strategy' and 'match_by'; only one is applied. Choose one."
-            )
-        if strategy and strategy not in SPECIAL_CASE_STRATEGIES:
-            raise ValueError(
-                f"Unknown special-case allocation strategy {strategy!r}; expected "
-                f"one of {sorted(SPECIAL_CASE_STRATEGIES)}."
-            )
+        rule = case["allocation_rule"]
+        strategy = rule["strategy"]
+        match_by = rule["match_by"]
 
         selected_venue = None
 
@@ -145,7 +130,7 @@ class _SpecialCasesMixin:
             return True
 
         res_name = get_attribute(person, "residence.name")
-        if_no_match = rule.get("if_no_match", "error")
+        if_no_match = rule["if_no_match"]
         if if_no_match == "error":
             raise ValueError(
                 f"Special case allocation failed for person {person.id} with residence '{res_name}'"
@@ -161,7 +146,7 @@ class _SpecialCasesMixin:
         try:
             parts = []
             for criterion in match_by:
-                source = criterion.get("source", "")
+                source = criterion["source"]
                 if source.startswith("person."):
                     val = get_attribute(person, source.replace("person.", ""))
                     if val is None:
@@ -179,17 +164,9 @@ class _SpecialCasesMixin:
 
     def _venue_matches_criteria(self, person, venue, match_by: List[Dict]) -> bool:
         for criterion in match_by:
-            source = criterion.get("source")
-            target = criterion.get("target")
-            match_type = criterion.get("match_type", "exact")
-            # Guarding the comparison on the match type meant any other value
-            # compared nothing, so every venue satisfied the criterion.
-            if match_type != "exact":
-                raise ValueError(
-                    f"Unknown match_by match_type {match_type!r}; 'exact' is the only "
-                    f"comparison implemented."
-                )
-
+            source = criterion["source"]
+            target = criterion["target"]
+            # `parse` accepts only `match_type: exact`.
             src_val = get_attribute(person, source.replace("person.", ""))
             tgt_val = get_attribute(venue, target.replace("venue.", ""))
 

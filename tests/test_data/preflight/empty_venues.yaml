@@ -1,0 +1,2 @@
+# Smallest venues config that passes preflight: no venue types.
+venue_types: {}

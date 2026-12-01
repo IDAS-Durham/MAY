@@ -3,7 +3,7 @@ import numpy as np
 from typing import Dict, List, Any, Optional
 from collections import defaultdict
 
-from .assignment_config import AttributeAssignmentConfig
+from .assignment_config import AttributeAssignmentConfig, AttributeAssignmentError
 from .data_sources import DataSourceManager
 from .strategies import create_strategy
 from may.utils.attribute_access import get_attribute
@@ -11,17 +11,9 @@ from may.utils.attribute_access import get_attribute
 logger = logging.getLogger("may.attribute_assignment.assigner")
 
 
-class AttributeAssignmentError(Exception):
-    """Raised when assignment can't complete on the given data/config. Mirrors
-    PopulationError/VenueError/HouseholdError: every eligible person is assigned
-    on complete data, or the build fails loud. A person left unassigned for any
-    reason (strategy failure, unclassifiable residence, no matching role, no
-    value) aborts the run."""
-
-
 def assign_attributes(
     venue_manager,
-    config_path: str,
+    config: AttributeAssignmentConfig,
     geo_units: Optional[set] = None,
     geo_units_by_level: Optional[Dict[str, set]] = None,
 ) -> Dict[str, Any]:
@@ -30,7 +22,7 @@ def assign_attributes(
 
     Args:
         venue_manager: VenueManager with households and venues
-        config_path: Path to YAML configuration file
+        config: The built attribute assignment config
         geo_units: Optional set of geo unit codes to preload data for
         geo_units_by_level: The same names split by hierarchy level. Sources that
             declare the level their values live at match against one level only.
@@ -38,9 +30,6 @@ def assign_attributes(
     Returns:
         Assignment statistics dictionary
     """
-    # Load configuration
-    config = AttributeAssignmentConfig.from_yaml(config_path)
-
     # Initialize data manager
     data_manager = DataSourceManager(config)
 
@@ -55,7 +44,7 @@ def assign_attributes(
             data_manager.load_all()
     except (FileNotFoundError, RuntimeError, ValueError, KeyError) as e:
         raise AttributeAssignmentError(
-            f"could not load data sources for '{config_path}': {e}"
+            f"could not load data sources for '{config.config_path}': {e}"
         ) from e
 
     # Create assigner and run

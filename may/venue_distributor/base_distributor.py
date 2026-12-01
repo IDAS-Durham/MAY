@@ -5,9 +5,12 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 from scipy.spatial import cKDTree
 import logging
+from may.preflight.config_reader import FAILED
+from may.preflight.config_stage import ConfigError
 from may.utils import path_resolver as pr
 from may.utils.attribute_access import _compile_attribute, get_attribute
-from may.utils.yaml_loader import load_yaml
+
+from .distributor_settings import normalise_match_value, parse_distributor_settings
 
 logger = logging.getLogger(__name__)
 
@@ -16,31 +19,59 @@ logger = logging.getLogger(__name__)
 _INTEGER_SLOT_ATTRIBUTES = frozenset({"age", "residence.id"})
 
 
+def each(readers):
+    """The readers an `items` read gave: none when absent or failed."""
+    return [] if readers is None or readers is FAILED else readers
+
+
+def check_venue_type(reader, key, default=None):
+    """A venue type a distributor names: a name. Any name is accepted, since steps
+    (residence allocation, routes, child creators, ...) create venue types at runtime.
+    Required unless `default` is given."""
+    if default is None:
+        return reader.name(key, give="a venue type name")
+    return reader.name(key, default=default, give="a venue type name")
+
+
+def resolve_data_path(file_path, config_path):
+    """
+    Resolve portable path tokens (${data_root} etc.), then try the path
+    as-given (CWD-relative) before resolving against the project root, taken
+    as three levels above `config_path` (configs/<year>/distributors/xxx.yaml).
+    """
+    full_path = Path(pr.resolve(file_path))
+    if not full_path.is_absolute() and not full_path.exists() and config_path:
+        candidate = Path(config_path).parent.parent.parent / full_path
+        if candidate.exists():
+            full_path = candidate
+    return str(full_path)
+
+
+class DistributorConfigError(ConfigError, ValueError):
+    """A distributor config cannot be built; the message lists every problem."""
+
+
 class BaseDistributor:
     """
     Base class for all venue distributors, providing shared infrastructure
     for configuration, spatial queries, and geographic management.
     """
 
-    def __init__(self, config_file: str = None, config_dict: Dict = None):
+    # `venue_selection.consider_by` vocabulary; a type with a narrower one overrides it.
+    CONSIDER_BY = ("count", "distance", "geo_unit")
+
+    def __init__(self, config: Dict, config_path=None):
         """
-        Initialize BaseDistributor.
+        Initialise BaseDistributor from its parsed config; reads no file.
 
         Args:
-            config_file: Path to YAML config file
-            config_dict: Dictionary config (alternative to file)
+            config: The resolved config, see `parse`
+            config_path: Where the config file was found, for data paths written relative to it
         """
-        if config_file:
-            config_file = pr.resolve(str(config_file))
-            self.config = load_yaml(config_file)
-            self.config_path = Path(config_file)
-        elif config_dict:
-            self.config = config_dict
-            self.config_path = None
-        else:
-            raise ValueError("Must provide either config_file or config_dict")
+        self.config = config
+        self.config_path = Path(config_path) if config_path is not None else None
 
-        self.verbose = self.config.get("settings", {}).get("verbose", False)
+        self.verbose = config["run"]["verbose"]
 
         # Statistics and tracking
         self.stats = {}
@@ -48,12 +79,8 @@ class BaseDistributor:
 
         # Geographical level configuration. Required at the point of use, so
         # distributors that skip geo venue search (e.g. route) can leave it unset.
-        self.venue_geo_level = self.config.get("venue_selection", {}).get(
-            "venue_geo_level"
-        )
-        self.batch_geo_level = self.config.get("venue_selection", {}).get(
-            "batch_geo_level", self.venue_geo_level
-        )
+        self.venue_geo_level = config["venue_selection"]["venue_geo_level"]
+        self.batch_geo_level = config["venue_selection"]["batch_geo_level"]
 
         # Spatial indexing (supports multiple venue types)
         self.spatial_indices = {}  # venue_type -> cKDTree
@@ -64,29 +91,15 @@ class BaseDistributor:
         self.person_id_to_index = {}
         self.attribute_mappings = {}  # attr_name -> {value: int_index}
 
-    def _pre_process_filters(self, filters: List[Dict]) -> List[Dict]:
-        """Pre-process filters to avoid repeated path parsing."""
-        processed = []
-        for f in filters:
-            p_filter = f.copy()
-            attr_name = f.get("attribute")
-            if attr_name:
-                parts = attr_name.split(".")
-                p_filter["path_parts"] = parts
-                p_filter["is_nested"] = len(parts) > 1
-                p_filter["is_residence"] = parts[0] == "residence"
-                if p_filter["is_residence"]:
-                    p_filter["residence_parts"] = parts[1:]
-            else:
-                p_filter["is_nested"] = False
-            processed.append(p_filter)
-        return processed
+    @classmethod
+    def parse(cls, reader, context):
+        """The shared sections' settings, problems recorded through `reader`; subclasses
+        extend with their own schema. Each section the constructor reads with `.get` must be a mapping."""
+        return parse_distributor_settings(reader, context, cls.CONSIDER_BY)
 
     def _get_person_location(self, person) -> Optional[Tuple[float, float]]:
         """Get a person's coordinates from the configured location source."""
-        source = self.config.get("venue_selection", {}).get(
-            "locate_person_by", "geographical_unit.coordinates"
-        )
+        source = self.config["venue_selection"]["locate_person_by"]
         location = get_attribute(person, source, nested_properties=False)
         if source.startswith("properties.") and isinstance(location, str):
             world = getattr(self, "world", None)
@@ -174,10 +187,7 @@ class BaseDistributor:
         if target_level is None:
             target_level = self._require_venue_geo_level()
 
-        # Get the locate_person_by config (default to 'geographical_unit')
-        loc_source = self.config.get("venue_selection", {}).get(
-            "locate_person_by", "geographical_unit"
-        )
+        loc_source = self.config["venue_selection"]["locate_person_by"]
 
         person_geo_unit = None
 
@@ -345,27 +355,6 @@ class BaseDistributor:
                     [mapping.get(v, 0) for v in values], dtype=np.int32
                 )
 
-    def _normalize_value(self, val: Any) -> str:
-        """
-        Normalize value to a clean string for matching.
-        Handles float-to-string conversion issues (e.g., 787.0 -> "787").
-        """
-        if val is None or val == "":
-            return ""
-
-        # If it's a float that's actually an integer, convert to int string
-        if isinstance(val, (float, np.floating)):
-            if val.is_integer():
-                return str(int(val))
-            return str(val)
-
-        # If it's already a string that looks like a whole number float, clean it
-        s_val = str(val).strip()
-        if s_val.endswith(".0"):
-            return s_val[:-2]
-
-        return s_val
-
     def _safe_int(self, val: Any) -> int:
         """Safe conversion to integer, handling None, empty strings, and NaN."""
         if val is None or val == "":
@@ -379,19 +368,14 @@ class BaseDistributor:
         except (ValueError, TypeError, OverflowError):
             return 0
 
-    def _can_vectorize_filters(self, filters: List[Dict]) -> bool:
+    def _can_vectorize_filters(self, filters: Tuple[Dict, ...]) -> bool:
         """Check if all filters in the list are supported by the current vectorized arrays."""
         if not self.population_arrays:
             return False
-
-        for rule in filters:
-            attr = rule.get("attribute")
-            if attr not in self.population_arrays:
-                return False
-        return True
+        return all(rule["attribute"] in self.population_arrays for rule in filters)
 
     def _apply_filters_vectorized(
-        self, indices: np.ndarray, filters: List[Dict]
+        self, indices: np.ndarray, filters: Tuple[Dict, ...]
     ) -> np.ndarray:
         """Apply filters using vectorized boolean masks and dynamic mappings."""
         if len(indices) == 0:
@@ -400,15 +384,14 @@ class BaseDistributor:
         mask = np.ones(len(indices), dtype=bool)
 
         for rule in filters:
-            attr = rule.get("attribute")
+            attr = rule["attribute"]
             if attr not in self.population_arrays:
                 continue
 
             current_vals = self.population_arrays[attr][indices]
 
-            filter_type = rule.get("type", "numerical")
-            if filter_type == "numerical":
-                min_val, max_val = rule.get("min"), rule.get("max")
+            if rule["type"] == "numerical":
+                min_val, max_val = rule["min"], rule["max"]
                 if min_val is not None:
                     mask &= current_vals >= min_val
                 if max_val is not None:
@@ -418,15 +401,15 @@ class BaseDistributor:
                 mapping = self.attribute_mappings.get(attr, {})
 
                 # Single value filter
-                val = rule.get("value")
+                val = rule["value"]
                 if val is not None:
                     # Try direct lookup, then normalized lookup
                     target_code = mapping.get(val)
                     if target_code is None:
                         # Normalize both search value and mapping keys if needed
-                        norm_val = self._normalize_value(val)
+                        norm_val = normalise_match_value(val, case_sensitive=True)
                         for m_val, m_code in mapping.items():
-                            if self._normalize_value(m_val) == norm_val:
+                            if normalise_match_value(m_val, case_sensitive=True) == norm_val:
                                 target_code = m_code
                                 break
 
@@ -436,15 +419,15 @@ class BaseDistributor:
                         mask &= False
 
                 # Multi-value filter
-                vals = rule.get("values", [])
+                vals = rule["values"]
                 if vals:
                     allowed_codes = []
                     for v in vals:
                         code = mapping.get(v)
                         if code is None:
-                            norm_v = self._normalize_value(v)
+                            norm_v = normalise_match_value(v, case_sensitive=True)
                             for m_val, m_code in mapping.items():
-                                if self._normalize_value(m_val) == norm_v:
+                                if normalise_match_value(m_val, case_sensitive=True) == norm_v:
                                     code = m_code
                                     break
                         if code is not None:
@@ -469,36 +452,33 @@ class BaseDistributor:
 
     def _get_venue_capacity(self, venue) -> int:
         """Get the total capacity of a venue from configuration or default attributes."""
+        allocation = self.config["allocation"]
         # fixed_capacity overrides everything
-        allocation_config = self.config.get("allocation", {})
-        fixed = allocation_config.get("fixed_capacity")
-        if fixed is not None:
-            return fixed
+        if allocation["fixed_capacity"] is not None:
+            return allocation["fixed_capacity"]
 
         # Check for specific capacity column in venue object (attributes or properties)
-        col = allocation_config.get("capacity_column")
+        column = allocation["capacity_column"]
         capacity = None
 
-        if col:
-            if hasattr(venue, col):
-                capacity = getattr(venue, col)
-            elif hasattr(venue, "properties") and col in venue.properties:
-                capacity = venue.properties[col]
+        if column:
+            if hasattr(venue, column):
+                capacity = getattr(venue, column)
+            elif hasattr(venue, "properties") and column in venue.properties:
+                capacity = venue.properties[column]
 
         # Handle missing capacity based on config
-        capacity_handling = allocation_config.get("capacity_handling", {})
+        capacity_handling = allocation["capacity_handling"]
         if capacity is None or pd.isna(capacity):
-            if_missing = capacity_handling.get("if_missing", "ignore")
-            if if_missing == "ignore":
+            if capacity_handling["if_missing"] == "ignore":
                 return 1_000_000  # Effective unlimited
-            elif if_missing == "default":
-                return capacity_handling.get("default_capacity", 1000)
+            elif capacity_handling["if_missing"] == "default":
+                return capacity_handling["default_capacity"]
             return 0
 
         # Handle zero capacity based on config
         if int(capacity) == 0:
-            if_zero = capacity_handling.get("if_zero", "skip")
-            if if_zero == "ignore":
+            if capacity_handling["if_zero"] == "ignore":
                 return 1_000_000  # Effective unlimited
             return 0
 
@@ -515,16 +495,15 @@ class BaseDistributor:
         capacity = self._get_venue_capacity(venue)
         return max(0, capacity - current)
 
-    def _filter_venues_by_capacity(self, venues: List) -> List:
-        """Filter venues that still have remaining capacity."""
-        allocation_config = self.config.get("allocation", {})
+    def _filter_venues_by_capacity(self, venues: List, allocation=None) -> List:
+        """Venues that still have remaining capacity under `allocation`, by default the distributor's own."""
+        allocation = allocation or self.config["allocation"]
 
         # Check if capacity tracking is actually enabled
-        if not allocation_config.get("track_capacity", True):
+        if not allocation["track_capacity"]:
             return venues
 
-        when_full = allocation_config.get("when_full", "exclude")
-        if when_full == "overflow":
+        if allocation["when_full"] == "overflow":
             return venues
 
         available = []

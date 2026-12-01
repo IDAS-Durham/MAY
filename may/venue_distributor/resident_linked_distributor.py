@@ -2,10 +2,16 @@ import logging
 import random
 import time
 from typing import Dict, List
-from .base_distributor import BaseDistributor
+from may.geography.geography import check_geo_level
+from may.preflight.config_reader import FAILED, all_or_failed
+from .distributor_settings import parse_filters
+from .base_distributor import BaseDistributor, check_venue_type
 from ._allocation import VenueAllocation
 
 logger = logging.getLogger("resident_linked_distributor")
+
+# Any other value links people one by one; a typo would silently do that.
+LINK_LEVELS = ("household", "person")
 
 
 class ResidentLinkedDistributor(BaseDistributor):
@@ -17,25 +23,51 @@ class ResidentLinkedDistributor(BaseDistributor):
     This replicates the JUNE 1 care home linking behavior while remaining generic.
     """
 
-    def __init__(self, config_file: str = None, config_dict: Dict = None):
-        super().__init__(config_file, config_dict)
+    @classmethod
+    def parse(cls, reader, context):
+        settings = super().parse(reader, context)
+        multiplier = reader.number("multiplier", default=1)
+        if multiplier is not FAILED and multiplier < 0:
+            reader.problem(
+                f"must be a number of visitor units per resident, 0 or more; got {multiplier!r}", at="multiplier"
+            )
+            multiplier = FAILED
+        own_settings = dict(
+            target_venue_type=check_venue_type(reader, "target_venue_type", default="care_home"),
+            resident_subset=reader.name("resident_subset", default="resident", give="the venue subset residents are in"),
+            activity_map_key=reader.name(
+                "activity_map_key", default="leisure", give="the activity visitors are registered under"
+            ),
+            link_level=reader.one_of("link_level", LINK_LEVELS, default="household"),
+            multiplier=multiplier,
+            geography_level=check_geo_level(reader, "geography_level", context),
+            subset_key=reader.name("subset_key", default="visitor", give="the venue subset visitors join"),
+        )
+        visitor_eligibility = reader.section("visitor_eligibility", default={})
+        visitor_filters = parse_filters(visitor_eligibility, "global_filters")
+        if settings is FAILED or visitor_eligibility.failed:
+            return FAILED
+        if own_settings["geography_level"] is None:
+            own_settings["geography_level"] = settings["venue_selection"]["batch_geo_level"]
+        return all_or_failed({**settings, **own_settings, "visitor_filters": visitor_filters})
 
-        # Configuration
-        self.target_venue_type = self.config.get("target_venue_type", "care_home")
-        self.resident_subset = self.config.get("resident_subset", "resident")
-        self.activity_map_key = self.config.get("activity_map_key", "leisure")
-        self.link_level = self.config.get(
-            "link_level", "household"
-        )  # 'person' or 'household'
-        self.multiplier = self.config.get("multiplier", 1)  # Visitors per resident
+    def __init__(self, config: Dict, config_path=None):
+        super().__init__(config, config_path)
+
+        self.target_venue_type = config["target_venue_type"]
+        self.resident_subset = config["resident_subset"]
+        self.activity_map_key = config["activity_map_key"]
+        self.link_level = config["link_level"]
+        self.multiplier = config["multiplier"]  # Visitor units per resident
+        self.geography_level = config["geography_level"]
+        self.visitor_subset = config["subset_key"]
 
         # Component managers
         self._allocation = VenueAllocation(self)
 
-        self.visitor_filters = self.config.get("visitor_eligibility", {}).get(
-            "global_filters", []
-        )
-        self._pre_processed_filters = self._pre_process_filters(self.visitor_filters)
+        # The shared filtering reads these; visitors have no household exclusions.
+        self.global_filters = config["visitor_filters"]
+        self.exclusion = {"households": {}}
 
         logger.info(
             f"Initialized ResidentLinkedDistributor for '{self.target_venue_type}'"
@@ -63,7 +95,7 @@ class ResidentLinkedDistributor(BaseDistributor):
         logger.info(f"  Setting up filtering manager...")
 
         # 3. Batch processing by geography level
-        geo_level = self.config.get("geography_level", self.batch_geo_level)
+        geo_level = self.geography_level
         geo_units = list(world.geography.get_units_by_level(geo_level).values())
 
         logger.info(
@@ -135,9 +167,8 @@ class ResidentLinkedDistributor(BaseDistributor):
 
         needed_attrs = ["age", "sex", "residence.id"]
         # Add attributes from filters
-        for f in self._pre_processed_filters:
-            if f.get("attribute"):
-                needed_attrs.append(f["attribute"])
+        for filter_rule in self.global_filters:
+            needed_attrs.append(filter_rule["attribute"])
 
         needed_attrs = list(set(needed_attrs))
         self._build_population_arrays(world.people, needed_attrs)
@@ -206,7 +237,7 @@ class ResidentLinkedDistributor(BaseDistributor):
 
         venue_subset_to_people = {}  # (venue, subset_key) -> [list of people]
 
-        subset_key = self.config.get("subset_key", "visitor")
+        subset_key = self.visitor_subset
         activity_key = self.activity_map_key
         venue_type = self.target_venue_type
 

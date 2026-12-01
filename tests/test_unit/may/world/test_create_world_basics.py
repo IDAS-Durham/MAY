@@ -1,12 +1,18 @@
+import logging
 import os
 import sys
+from pathlib import Path
 import numpy as np
 import numba as nb
 import pytest
 from unittest.mock import patch, MagicMock
 import create_world
-from create_world import set_random_seed, main, setup_population
-from may.population import PopulationError
+from contextlib import ExitStack, contextmanager
+from may.geography.geography import Geography
+from may.geography.venue_manager import VenueManager
+from may.population.population import PopulationManager
+from may.timeline import ParsedTimeline
+from create_world import set_random_seed, main
 from may.utils import path_resolver as pr
 
 def test_set_random_seed_consistency():
@@ -42,13 +48,13 @@ def test_set_random_seed_consistency():
     np_val_3 = np.random.random()
     assert np_val_1 != np_val_3, "Different seeds produced the same random number"
 
-@patch('create_world.setup_geography')
-def test_main_cli_arg_parsing(mock_setup_geography):
+@patch('create_world.Geography')
+def test_main_cli_arg_parsing(mock_geography_class):
     """
     Test that main() correctly parses CLI arguments and attempts to open the correct config.
     We test up until the config open logic (lines 60-79).
     """
-    # We patch setup_geography but we actually expect it to fail reading
+    # We patch Geography but we actually expect it to fail reading
     # if the config does not exist, so let's use a real, minimal file
     test_config_path = "tests/test_data/micro_world/test_micro_config.yaml"
     
@@ -70,75 +76,64 @@ def test_main_cli_arg_parsing(mock_setup_geography):
         with patch('builtins.open') as mock_open:
             # We mock yaml reading to return an empty dict
             with patch('yaml.safe_load', return_value={}):
-                # It will then throw an error or exit because setup_geography won't work properly
+                # It will then throw an error or exit because Geography.from_config won't work properly
                 # with an empty dictionary but we only care that it got here
-                mock_setup_geography.return_value = (MagicMock(), None)
                 
                 # Mock world and venues so it does not crash when moving forward
-                with patch('create_world.VenueManager'):
+                with patch('create_world.VenueManager'), patch('create_world.run_preflight'):
                     with patch('create_world.PopulationManager'):
                         with patch('create_world.World'):
                             # Stop it from executing the big timeline logic and return early by patching
                             # we can just let it run through safely since it's mocked
                             try:
                                 main()
-                            except Exception:
+                            except (Exception, SystemExit):
                                 pass # We only care that config was read
                                 
             # Assert config was attempted to be opened
             mock_open.assert_any_call(test_config_path, "r", encoding="utf-8-sig")
 
 
-def test_unknown_population_type_rejected():
-    """A typo'd population.type must fail loud, not silently run matrix."""
-    config = {"population": {"type": "explict"}}
-    with pytest.raises(PopulationError, match="Unknown population.type"):
-        setup_population(config, MagicMock())
-
-
-def test_explicit_population_missing_filename_rejected():
-    """explicit mode without a filename fails loud through the same mechanism."""
-    config = {"population": {"type": "explicit"}}
-    with pytest.raises(PopulationError, match="requires a 'filename'"):
-        setup_population(config, MagicMock())
-
-
-def test_batch_data_dir_is_resolved_once_for_every_mode():
-    """${data_root} templating applies in explicit_batch mode: data_dir is
-    resolved once and the same resolved value reaches both the constructor and
-    the batch loader (no divergent raw re-read)."""
-    old = pr._resolver
-    pr.init(config_root="/cfg", data_root="/data", output_root="/out")
-    try:
-        config = {"population": {"type": "explicit_batch",
-                                 "data_dir": "${data_root}/population"}}
-        with patch("create_world.PopulationManager") as MockPM:
-            setup_population(config, MagicMock())
-        assert MockPM.call_args.kwargs["data_dir"] == "/data/population"
-        loader = MockPM.return_value.load_batch_explicit_from_csv
-        assert loader.call_args.kwargs["data_dir"] == "/data/population"
-    finally:
-        pr._resolver = old
+PREFLIGHT_DATA = Path(__file__).parents[3] / "test_data" / "preflight"
+CONSTANT_ATTRIBUTE = PREFLIGHT_DATA / "constant_attribute.yaml"
+# Passes the geography preflight; there the file must exist but is not opened.
+VALID_GEOGRAPHY_YAML = (
+    f"geography:\n  levels: [SGU, MGU]\n  data_dir: {PREFLIGHT_DATA}\n"
+    "  hierarchy_file: hierarchy.csv\n"
+)
+# Passes the population preflight; stub default demographics files.
+VALID_POPULATION_YAML = f"population:\n  data_dir: {PREFLIGHT_DATA}\n"
+VALID_TIMELINE_YAML = (
+    f"timeline:\n  enabled: true\n  steps:\n    - type: attribute\n      config: {CONSTANT_ATTRIBUTE}\n"
+)
 
 
 class TimelineReached(Exception):
     pass
 
 
-def test_main_hands_the_world_and_its_config_to_run_timeline(tmp_path):
+@contextmanager
+def patched_builds():
+    """Geography, venues and population built as mocks: no data loads."""
+    with ExitStack() as stack:
+        for stage in (Geography, VenueManager, PopulationManager):
+            stack.enter_context(patch.object(stage, "build"))
+        yield
+
+
+def test_main_hands_the_world_and_the_parsed_timeline_to_run_timeline(tmp_path):
     """create_world holds no timeline logic: the whole timeline is one call."""
     config_path = tmp_path / "config.yaml"
+    (tmp_path / "venues_config.yaml").write_text("venue_types: {}\n", encoding="utf-8")
     config_path.write_text(
-        f"serialization:\n  output_dir: {tmp_path}\n"
-        "timeline:\n  enabled: true\n  steps:\n"
-        "    - type: attribute\n      config: age.yaml\n",
+        VALID_GEOGRAPHY_YAML + VALID_POPULATION_YAML + f"venues:\n  data_dir: {tmp_path}\n"
+        f"serialization:\n  enabled: false\n  output_dir: {tmp_path}\n"
+        + VALID_TIMELINE_YAML,
         encoding="utf-8",
     )
     old = pr._resolver
     try:
-        with patch("create_world.setup_geography", return_value=(MagicMock(), None)), \
-                patch("create_world.VenueManager"), \
-                patch("create_world.PopulationManager"), \
+        with patched_builds(), \
                 patch("create_world.World") as world_class, \
                 patch("create_world.run_timeline", side_effect=TimelineReached) as run_timeline:
             with pytest.raises(TimelineReached):
@@ -147,23 +142,27 @@ def test_main_hands_the_world_and_its_config_to_run_timeline(tmp_path):
         pr._resolver = old
         create_world.bp._recorder = None
 
-    world, world_config = run_timeline.call_args.args
+    world, parsed_timeline = run_timeline.call_args.args
     assert world is world_class.return_value
-    assert world_config["timeline"]["steps"] == [{"type": "attribute", "config": "age.yaml"}]
+    assert isinstance(parsed_timeline, ParsedTimeline)
+    assert [step.step_type for step in parsed_timeline.steps] == ["attribute"]
 
 
 def test_main_exits_when_the_timeline_fails(tmp_path):
     """The library raises; only the entry point turns a timeline failure into an exit."""
     config_path = tmp_path / "config.yaml"
-    config_path.write_text(f"serialization:\n  output_dir: {tmp_path}\n", encoding="utf-8")
+    (tmp_path / "venues_config.yaml").write_text("venue_types: {}\n", encoding="utf-8")
+    config_path.write_text(
+        VALID_GEOGRAPHY_YAML + VALID_POPULATION_YAML + f"venues:\n  data_dir: {tmp_path}\nserialization:\n  enabled: false\n  output_dir: {tmp_path}\n"
+        + VALID_TIMELINE_YAML,
+        encoding="utf-8",
+    )
     old = pr._resolver
     try:
-        with patch("create_world.setup_geography", return_value=(MagicMock(), None)), \
-                patch("create_world.VenueManager"), \
-                patch("create_world.PopulationManager"), \
+        with patched_builds(), \
                 patch("create_world.World"), \
                 patch("create_world.run_timeline",
-                      side_effect=create_world.TimelineError("step failed")):
+                      side_effect=create_world.TimelineError("step failed")) as run_timeline:
             with pytest.raises(SystemExit) as excinfo:
                 main(create_world.parse_args(["--config", str(config_path)]))
     finally:
@@ -171,3 +170,228 @@ def test_main_exits_when_the_timeline_fails(tmp_path):
         create_world.bp._recorder = None
 
     assert excinfo.value.code == 1
+    run_timeline.assert_called_once()
+
+
+
+
+def write_world_config(tmp_path, venues_yaml="venue_types: {}\n", timeline_yaml=VALID_TIMELINE_YAML):
+    """Config whose venue YAML lives only under venues.data_dir, with serialisation on."""
+    venues_dir = tmp_path / "venues"
+    venues_dir.mkdir()
+    (venues_dir / "venues.yaml").write_text(venues_yaml, encoding="utf-8")
+    (venues_dir / "companies.csv").write_text("geo_unit,industry_code\nA,C\n", encoding="utf-8")
+    schema_path = tmp_path / "serialization.yaml"
+    schema_path.write_text(
+        "venues:\n  types:\n    company:\n      properties: [industry_code]\n", encoding="utf-8"
+    )
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        VALID_GEOGRAPHY_YAML + VALID_POPULATION_YAML + f"venues:\n  data_dir: {venues_dir}\n  config_file: venues.yaml\n"
+        f"serialization:\n  enabled: true\n  config_file: {schema_path}\n"
+        f"  output_dir: {tmp_path / 'output'}\n" + timeline_yaml,
+        encoding="utf-8",
+    )
+    return config_path
+
+
+COMPANY_VENUES = (
+    "settings:\n  filter_by_geography: false\n"
+    "venue_types:\n  company:\n    filename: companies.csv\n"
+)
+BROKEN_VENUES = "venue_types:\n  company:\n    enabled: 'yes'\n    filename: companies.csv\n"
+WARNING_VENUES = (
+    "venue_types:\n  company:\n    filename: companies.csv\n    filter_column: industry_code\n"
+)
+
+
+def run_main(config_path, *extra_args):
+    old = pr._resolver
+    try:
+        return main(create_world.parse_args(["--config", str(config_path), *extra_args]))
+    finally:
+        pr._resolver = old
+        create_world.bp._recorder = None
+
+
+def test_venue_config_only_under_data_dir_with_serialisation_loads_venues(tmp_path):
+    """Regression: the schema-gap check must not reopen the venue YAML relative to the cwd."""
+    config_path = write_world_config(tmp_path, COMPANY_VENUES)
+    with patch.object(Geography, "build"), \
+            patch.object(PopulationManager, "build"), \
+            patch("create_world.World") as world_class, \
+            patch("create_world.run_timeline", side_effect=TimelineReached):
+        with pytest.raises(TimelineReached):
+            run_main(config_path)
+    venues = world_class.call_args.kwargs["venues"]
+    assert "company" in venues.get_venue_types()
+
+
+def test_config_problem_exits_before_geography_loads(tmp_path):
+    config_path = write_world_config(tmp_path, BROKEN_VENUES)
+    with patch.object(Geography, "build") as geography_build:
+        with pytest.raises(SystemExit) as excinfo:
+            run_main(config_path)
+    assert excinfo.value.code == 1
+    geography_build.assert_not_called()
+
+
+def test_preflight_only_clean_config_stops_before_the_build(tmp_path):
+    config_path = write_world_config(tmp_path)
+    with patch.object(Geography, "build") as geography_build:
+        assert run_main(config_path, "--preflight-only") is None
+    geography_build.assert_not_called()
+    assert not (tmp_path / "output").exists()
+
+
+def test_preflight_only_warnings_alone_exit_cleanly(tmp_path):
+    config_path = write_world_config(tmp_path, WARNING_VENUES)
+    with patch.object(Geography, "build") as geography_build:
+        assert run_main(config_path, "--preflight-only") is None
+    geography_build.assert_not_called()
+
+
+def test_preflight_only_problems_exit_with_one(tmp_path):
+    config_path = write_world_config(tmp_path, BROKEN_VENUES)
+    with pytest.raises(SystemExit) as excinfo:
+        run_main(config_path, "--preflight-only")
+    assert excinfo.value.code == 1
+
+
+def test_preflight_only_reports_venue_and_timeline_problems_together(tmp_path, caplog):
+    config_path = write_world_config(tmp_path, BROKEN_VENUES, timeline_yaml="timeline:\n  enabled: false\n")
+    with caplog.at_level(logging.INFO, logger="preflight"):
+        with pytest.raises(SystemExit) as excinfo:
+            run_main(config_path, "--preflight-only")
+    assert excinfo.value.code == 1
+    assert "venue_types.company.enabled" in caplog.text
+    assert "timeline.enabled" in caplog.text
+
+
+def test_timeline_problem_exits_before_geography_loads(tmp_path):
+    config_path = write_world_config(tmp_path, timeline_yaml="timeline:\n  enabled: false\n")
+    with patch.object(Geography, "build") as geography_build:
+        with pytest.raises(SystemExit) as excinfo:
+            run_main(config_path)
+    assert excinfo.value.code == 1
+    geography_build.assert_not_called()
+
+
+SCHEMA_YAML = "venues:\n  types:\n    company:\n      properties: [industry_code]\n"
+
+
+def write_serialisation_config(tmp_path, serialisation_yaml):
+    """Minimal config whose only real block under test is `serialization`."""
+    (tmp_path / "venues_config.yaml").write_text("venue_types: {}\n", encoding="utf-8")
+    (tmp_path / "serialization.yaml").write_text(SCHEMA_YAML, encoding="utf-8")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        VALID_GEOGRAPHY_YAML + VALID_POPULATION_YAML + f"venues:\n  data_dir: {tmp_path}\n"
+        + serialisation_yaml + VALID_TIMELINE_YAML,
+        encoding="utf-8",
+    )
+    return config_path
+
+
+def run_build(config_path, *extra_args):
+    """Run `main` with the build mocked out; returns (World class mock, bp.start mock)."""
+    with patched_builds(), \
+            patch("create_world.World") as world_class, \
+            patch("create_world.run_timeline"), \
+            patch("create_world.bp.start") as profile_start:
+        run_main(config_path, *extra_args)
+    return world_class, profile_start
+
+
+def enabled_block(tmp_path, extra=""):
+    return (
+        f"serialization:\n  enabled: true\n  config_file: {tmp_path / 'serialization.yaml'}\n"
+        f"  output_dir: {tmp_path / 'output'}\n" + extra
+    )
+
+
+def test_export_receives_settings_schema_and_path(tmp_path):
+    from may.serialization import SerialisationConfig
+
+    config_path = write_serialisation_config(
+        tmp_path, enabled_block(tmp_path, "  filename: scenario.h5\n")
+    )
+    world_class, _ = run_build(config_path)
+    export = world_class.return_value.export_to_hdf5
+    export.assert_called_once_with(
+        os.path.join(str(tmp_path / "output"), "scenario.h5"),
+        SerialisationConfig.from_file(str(tmp_path / "serialization.yaml")),
+    )
+    assert (tmp_path / "output").is_dir()
+
+
+def test_filename_argument_overrides_block_filename(tmp_path):
+    config_path = write_serialisation_config(
+        tmp_path, enabled_block(tmp_path, "  filename: scenario.h5\n")
+    )
+    world_class, _ = run_build(config_path, "--filename", "override.h5")
+    export_path = world_class.return_value.export_to_hdf5.call_args.args[0]
+    assert export_path == os.path.join(str(tmp_path / "output"), "override.h5")
+
+
+def test_disabled_serialisation_does_not_export(tmp_path):
+    config_path = write_serialisation_config(
+        tmp_path, f"serialization:\n  enabled: false\n  output_dir: {tmp_path}\n"
+    )
+    world_class, _ = run_build(config_path)
+    world_class.return_value.export_to_hdf5.assert_not_called()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_profile_dir_is_settings_output_dir(tmp_path, enabled):
+    block = (
+        enabled_block(tmp_path) if enabled
+        else f"serialization:\n  enabled: false\n  output_dir: {tmp_path / 'output'}\n"
+    )
+    config_path = write_serialisation_config(tmp_path, block)
+    _, profile_start = run_build(config_path)
+    assert profile_start.call_args.args[0] == str(tmp_path / "output")
+
+
+MICRO_WORLD = Path(__file__).parents[3] / "test_data" / "micro_world"
+
+
+def write_micro_config(tmp_path):
+    """A world small enough to build for real: geography, people, venues, one attribute step."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f"geography:\n  data_dir: {MICRO_WORLD / 'geography'}\n  levels: [SGU, MGU, LGU]\n"
+        "  hierarchy_file: hierarchy.csv\n"
+        f"population:\n  type: explicit\n  data_dir: {MICRO_WORLD / 'population'}\n"
+        "  filename: people.csv\n  column_mapping: {geo_unit: location}\n"
+        f"venues:\n  data_dir: {MICRO_WORLD / 'venues'}\n  config_file: test_venues_config.yaml\n"
+        f"serialization:\n  enabled: false\n  output_dir: {tmp_path / 'output'}\n"
+        + VALID_TIMELINE_YAML,
+        encoding="utf-8",
+    )
+    return config_path
+
+
+class ConfigReadAfterPreflight(AssertionError):
+    pass
+
+
+def refuse(*args, **kwargs):
+    raise ConfigReadAfterPreflight(f"config read after preflight: {args}")
+
+
+def test_a_full_build_reads_no_config_after_preflight(tmp_path):
+    real_run_preflight = create_world.run_preflight
+    stack = ExitStack()
+
+    def run_preflight_then_refuse_config_reads(config):
+        context = real_run_preflight(config)
+        stack.enter_context(patch.object(pr, "find_config_file", side_effect=refuse))
+        stack.enter_context(patch("yaml.safe_load", side_effect=refuse))
+        stack.enter_context(patch("yaml.load", side_effect=refuse))
+        return context
+
+    with stack, patch("create_world.run_preflight", side_effect=run_preflight_then_refuse_config_reads):
+        world = run_main(write_micro_config(tmp_path))
+
+    assert len(world.population.get_all_people()) > 0

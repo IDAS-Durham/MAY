@@ -1,4 +1,5 @@
 import pytest
+from tests.test_unit.may.config_contexts import geography_context
 from may.geography import Geography
 from may.population.population import PopulationManager
 from may.geography.venue_manager import VenueManager
@@ -7,6 +8,7 @@ from may.residence.composition_pattern import CompositionPattern
 from may.residence.relationship_rules import RelationshipRule
 from may.population.person import Person
 import numpy as np
+from tests.test_unit.may.residence.household_checks import build_household_distributor
 
 # --- Real Objects Setup ---
 
@@ -18,8 +20,11 @@ def geography():
 
 @pytest.fixture
 def venue_manager(geography):
-    vm = VenueManager(geography, data_dir="tests/test_data/micro_world/venues")
-    vm.load_from_yaml_config("test_venues_config.yaml")
+    vm = VenueManager.from_config(
+        {"data_dir": "tests/test_data/micro_world/venues", "config_file": "test_venues_config.yaml"},
+        geography_context(levels=geography.levels),
+        geography=geography,
+    )
     return vm
 
 @pytest.fixture
@@ -33,12 +38,15 @@ def population_manager(geography):
 
 @pytest.fixture
 def distributor(geography, population_manager, venue_manager):
-    distributor = HouseholdDistributor(
+    distributor = build_household_distributor(
+        {
+            "data_dir": "tests/test_data/micro_world/households",
+            "config_file": "test_households_config.yaml",
+            "data_file": "households.csv",
+        },
         geography=geography,
         population=population_manager,
         venue_manager=venue_manager,
-        data_dir="tests/test_data/micro_world/households",
-        config_file="test_households_config.yaml"
     )
     # Ensure person pools are initialized as empty dicts for each category
     distributor.person_pool_by_geo_unit = {"SGU_001": [{} for _ in distributor.categories]}

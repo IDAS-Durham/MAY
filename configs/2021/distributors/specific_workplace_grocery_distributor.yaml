@@ -46,14 +46,6 @@ eligibility:
       description: "Only on-site workers take a post here; From_Home workers have an employer but no on-site post"
       values: ["Normal", "Hybrid"]
 
-  attributes:
-    - name: "properties.work_sector"
-      type: "categorical"
-      description: "Person's work_sector should be G"
-      matching_rules:
-        "G": ["G"]
-      case_sensitive: false
-
 venue_selection:
   consider_by: "geo_unit"
 
