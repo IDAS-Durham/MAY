@@ -12,7 +12,7 @@ DISTANCE_UNITS = ("km", "miles", "meters")
 WHEN_FULL = ("exclude", "overflow")
 IF_MISSING = ("ignore", "default", "skip")
 IF_ZERO = ("ignore", "skip")
-FILTER_TYPES = ("numerical", "categorical")
+MATCH_TYPES = ("numerical", "categorical")
 PRIORITY_ORDERS = ("age_desc",)
 EXCLUSION_KINDS = ("households",)
 FALLBACK_STRATEGIES = ("skip", "relax_distance", "relax_capacity", "assign_closest")
@@ -132,7 +132,8 @@ def _bound(rule, key):
     return value if value is None or value is FAILED else rule.number(key)
 
 
-CONDITION_KEYS = ("min", "max", "value", "values", "present")
+CONDITION_KEYS = ("min", "max", "values", "present")
+FILTER_KEYS = ("attribute", *CONDITION_KEYS, "description")
 
 
 def _present(rule):
@@ -145,25 +146,47 @@ def _present(rule):
     return FAILED
 
 
+def _unknown_key_messages(rule):
+    """Set messages for keys person filters no longer read."""
+    written_value = rule.value("value")
+    shown = written_value if written_value is not None and not isinstance(written_value, (dict, list)) else "x"
+    return {
+        "type": "remove it; the condition sets how values compare",
+        "value": f"no longer read; write values: [{shown}]",
+    }
+
+
+def _filter_type(rule):
+    """`numerical` for min/max, `categorical` for values, `present` for present only;
+    a problem when min/max and values are both written."""
+    written = rule.value()
+    has_range = "min" in written or "max" in written
+    has_values = "values" in written
+    if has_range and has_values:
+        rule.problem("mixes min/max with values; a filter compares numbers or matches values, not both")
+        return FAILED
+    if has_range:
+        return "numerical"
+    return "categorical" if has_values else "present"
+
+
 def _parse_filter(rule):
-    """A resolved person filter. Its `type` is `present` when `present: true` is its only condition."""
+    """A resolved person filter; its `type` comes from its condition."""
     if rule.failed:
+        return FAILED
+    if rule.only_keys(FILTER_KEYS, messages=_unknown_key_messages(rule)) is FAILED:
         return FAILED
     attribute = rule.name("attribute", give="the attribute the filter reads")
     if not any(key in rule.value() for key in CONDITION_KEYS):
         rule.problem("states no condition; give min/max, values, or present: true")
         return FAILED
-    present = _present(rule)
-    only_present = present is True and not any(key in rule.value() for key in CONDITION_KEYS[:-1])
-    written_type = rule.one_of("type", FILTER_TYPES, default="numerical")
     fields = dict(
         attribute=attribute,
-        type="present" if only_present and written_type is not FAILED else written_type,
+        type=_filter_type(rule),
         min=_bound(rule, "min"),
         max=_bound(rule, "max"),
-        value=_single_value(rule, "value", instead=REMOVE_FOR_NO_FILTER),
         values=single_values(rule, "values", instead=REMOVE_FOR_NO_FILTER),
-        present=present,
+        present=_present(rule),
     )
     if all_or_failed(fields) is FAILED:
         return FAILED
@@ -248,7 +271,7 @@ def _parse_matching_rules(attribute, attribute_type, case_sensitive):
 
 def _parse_match_attribute(attribute):
     case_sensitive = attribute.true_or_false("case_sensitive", default=False)
-    attribute_type = attribute.one_of("type", FILTER_TYPES)
+    attribute_type = attribute.one_of("type", MATCH_TYPES)
     venue_column_noun = "the venue column to match against"
     if attribute_type == "categorical":
         # A categorical rule is looked up by the venue's value, so it needs the column holding it.

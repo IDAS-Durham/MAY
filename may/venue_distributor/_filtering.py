@@ -33,11 +33,7 @@ def _condition_holds(person_value, filter_rule: Dict) -> bool:
     elif filter_rule["type"] == "categorical":
         # Compared normalised, as the vectorised path compares them: "1", 1 and 1.0 are one value.
         key = normalise_match_value(person_value, case_sensitive=True)
-        if filter_rule["value"] is not None and key != normalise_match_value(filter_rule["value"], case_sensitive=True):
-            return False
-        if filter_rule["values"] is not None and key not in {
-            normalise_match_value(value, case_sensitive=True) for value in filter_rule["values"]
-        }:
+        if key not in {normalise_match_value(value, case_sensitive=True) for value in filter_rule["values"]}:
             return False
     return True
 

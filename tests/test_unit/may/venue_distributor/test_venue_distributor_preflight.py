@@ -61,7 +61,7 @@ GROUP = "eligibility:\n  priority_allocation:\n    groups:\n      - name: young\
 @pytest.mark.parametrize("text, key", [
     ("eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n      min: 1\n",
      "eligibility.global_filters[1].type"),
-    ("eligibility:\n  global_filters:\n    - type: numerical\n      min: 1\n",
+    ("eligibility:\n  global_filters:\n    - min: 1\n",
      "eligibility.global_filters[1].attribute"),
     ("eligibility:\n  global_filters:\n    - age\n", "eligibility.global_filters[1]"),
     ("eligibility:\n  global_filters: age\n", "eligibility.global_filters"),

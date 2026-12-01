@@ -247,6 +247,38 @@ def test_one_of_wrong_type():
     assert problems(report) == [("block.key", "must be one of a, b; got a list")]
 
 
+# --- only_keys -------------------------------------------------------------------------
+
+
+def test_only_keys_accepts_known_keys():
+    reader, report = reader_over({"min": 1, "values": [2]})
+    assert reader.only_keys(("min", "values")) is True
+    assert problems(report) == []
+
+
+def test_only_keys_is_one_finding_per_unknown_key_with_a_close_hint():
+    reader, report = reader_over({"min": 1, "valuse": [2], "operator": "=="})
+    assert reader.only_keys(("min", "max", "values")) is FAILED
+    assert problems(report) == [
+        ("block.valuse", "not a known key; did you mean values?"),
+        ("block.operator", "not a known key; give one of max, min, values"),
+    ]
+
+
+def test_only_keys_uses_a_set_message_for_a_named_key():
+    reader, report = reader_over({"type": "numerical"})
+    assert reader.only_keys(("min",), messages={"type": "remove it"}) is FAILED
+    assert problems(report) == [("block.type", "remove it")]
+
+
+def test_only_keys_on_an_inert_reader_records_nothing():
+    reader, report = reader_over({"bad": "not a mapping"})
+    inert = reader.section("bad")
+    found = problems(report)
+    assert inert.only_keys(("min",)) is FAILED
+    assert problems(report) == found
+
+
 # --- path ------------------------------------------------------------------------------
 
 

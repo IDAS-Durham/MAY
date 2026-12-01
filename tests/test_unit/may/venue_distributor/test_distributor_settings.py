@@ -516,18 +516,17 @@ eligibility:
       min: 4
       max: 18.5
     - attribute: sex
-      type: categorical
-      value: female
+      values: [female]
     - attribute: residence.type
-      type: categorical
       values: [household, 3]
+      description: where they live
 """
     parsed, report = preflight(write(tmp_path, text))
 
     assert report.problems == []
     assert parsed.config["eligibility"]["global_filters"] == (
         filter_rule("age", min=4, max=18.5),
-        filter_rule("sex", type="categorical", value="female"),
+        filter_rule("sex", type="categorical", values=("female",)),
         filter_rule("residence.type", type="categorical", values=("household", 3)),
     )
 
@@ -551,11 +550,8 @@ def test_an_absent_filter_bound_is_no_bound(tmp_path):
     assert parsed.config["eligibility"]["global_filters"] == (filter_rule("age", min=18),)
 
 
-@pytest.mark.parametrize(
-    "written",
-    ["- attribute: age\n", "- attribute: x\n      type: categorical\n"],
-    ids=["bare", "type_only"],
-)
+@pytest.mark.parametrize("written", ["- attribute: age\n", "- attribute: x\n      description: anyone\n"],
+                         ids=["bare", "description_only"])
 def test_a_filter_with_no_condition_is_one_problem_naming_present(tmp_path, written):
     text = f"venue_type: school\neligibility:\n  global_filters:\n    {written}"
     parsed, report = preflight(write(tmp_path, text))
@@ -575,14 +571,13 @@ def test_present_other_than_true_is_one_problem(tmp_path, value):
     assert "remove the filter" in report.problems[0].message
 
 
-def test_a_present_only_filter_resolves_to_type_present_whatever_type_is_written(tmp_path):
+def test_a_present_only_filter_resolves_to_type_present(tmp_path):
     text = """venue_type: school
 eligibility:
   global_filters:
     - attribute: properties.workplace_mgu
       present: true
     - attribute: sector
-      type: numerical
       present: true
 """
     parsed, report = preflight(write(tmp_path, text))
@@ -602,7 +597,6 @@ eligibility:
       min: 18
       present: true
     - attribute: sex
-      type: categorical
       values: [female]
       present: true
 """
@@ -613,6 +607,34 @@ eligibility:
         filter_rule("age", min=18),
         filter_rule("sex", type="categorical", values=("female",)),
     )
+
+
+def test_a_filter_mixing_a_range_with_values_is_one_problem(tmp_path):
+    text = "venue_type: school\neligibility:\n  global_filters:\n    - attribute: age\n      min: 18\n      values: [1]\n"
+    parsed, report = preflight(write(tmp_path, text))
+
+    assert parsed is None
+    assert keys(report.problems) == ["eligibility.global_filters[1]"]
+    assert "min/max" in report.problems[0].message and "values" in report.problems[0].message
+
+
+@pytest.mark.parametrize(
+    "written, key, message",
+    [
+        ("type: categorical\n      values: [a]", "type", "the condition sets how values compare"),
+        ("value: female", "value", "write values: [female]"),
+        ("min: 1\n      operator: '=='", "operator", "not a known key"),
+        ("valuse: [a]", "valuse", "did you mean values?"),
+    ],
+    ids=["leftover_type", "leftover_value", "unknown", "misspelt"],
+)
+def test_a_filter_key_that_is_not_known_is_one_problem_at_it(tmp_path, written, key, message):
+    text = f"venue_type: school\neligibility:\n  global_filters:\n    - attribute: age\n      {written}\n"
+    parsed, report = preflight(write(tmp_path, text))
+
+    assert parsed is None
+    assert keys(report.problems) == [f"eligibility.global_filters[1].{key}"]
+    assert message in report.problems[0].message
 
 
 class Home:
@@ -632,7 +654,7 @@ def test_a_filter_reads_its_attribute_path_from_each_person():
         {
             "venue_type": "school",
             "eligibility": {
-                "global_filters": [{"attribute": "residence.type", "type": "categorical", "value": "household"}]
+                "global_filters": [{"attribute": "residence.type", "values": ["household"]}]
             },
         }
     )
@@ -1152,8 +1174,8 @@ def test_social_contact_visit_keys_resolve_with_defaults(tmp_path):
 def test_social_contact_visit_filters_use_the_shared_rule_shape(tmp_path):
     text = SOCIAL_CONTACT_VISIT + (
         "eligibility:\n  global_filters:\n"
-        "    - {attribute: age, type: numerical, min: 16}\n"
-        "    - {attribute: properties.status, type: categorical, values: [employed]}\n"
+        "    - {attribute: age, min: 16}\n"
+        "    - {attribute: properties.status, values: [employed]}\n"
     )
     parsed, report = preflight(write(tmp_path, text))
 
@@ -1234,7 +1256,7 @@ def _visitor_and_world(**visitor_attributes):
     (filter_rule("age", min=16), {"age": 15}, False),
     (filter_rule("age", min=16), {"age": 16}, True),
     (filter_rule("age", max=60), {"age": 61}, False),
-    (filter_rule("sex", type="categorical", value="female"), {"sex": "male"}, False),
+    (filter_rule("sex", type="categorical", values=("female",)), {"sex": "male"}, False),
     (filter_rule("sex", type="categorical", values=("female",)), {"sex": "female"}, True),
     (filter_rule("properties.status", type="categorical", values=("employed",)),
      {"properties": {"status": "employed"}}, True),

@@ -369,12 +369,8 @@ class BaseDistributor:
                 if rule["type"] == "present":
                     continue
                 mapping = self.attribute_mappings[rule["attribute"]]
-                allowed_lists = [rule["values"]] if rule["values"] is not None else []
-                if rule["value"] is not None:
-                    allowed_lists.append([rule["value"]])
-                for allowed in allowed_lists:
-                    keys = {normalise_match_value(value, case_sensitive=True) for value in allowed}
-                    mask &= np.isin(current_values, [mapping[key] for key in keys if key in mapping])
+                keys = {normalise_match_value(value, case_sensitive=True) for value in rule["values"]}
+                mask &= np.isin(current_values, [mapping[key] for key in keys if key in mapping])
         return indices[mask]
 
     def _increment_venue_count(self, venue):

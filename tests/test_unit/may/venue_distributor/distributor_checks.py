@@ -78,7 +78,7 @@ def venue_settings(**sections):
 
 def filter_rule(attribute, type="numerical", **written):
     """A resolved filter: keys not `written` are None."""
-    return {"attribute": attribute, "type": type, "min": None, "max": None, "value": None, "values": None, **written}
+    return {"attribute": attribute, "type": type, "min": None, "max": None, "values": None, **written}
 
 
 def match_attribute(name, type, **written):

@@ -65,14 +65,12 @@ eligibility:
   global_filters:
     # 1. Age filter (FIRST - most restrictive, filters out most people)
     - attribute: "age"
-      type: "numerical"
       description: "Only consider people of school age (0-19 years)"
       min: 0
       max: 19
 
     # 2. Residence type filter (SECOND - only checked for people who pass age filter)
     - attribute: "residence.type"
-      type: "categorical"
       description: "Only allocate people living in households or boarding schools (exclude university dorms, care homes, etc.)"
       values: ["household", "boarding_school"]
 
@@ -100,12 +98,10 @@ eligibility:
 
         filters:
           - attribute: "age"
-            type: "numerical"
             min: 5
             max: 17
 
           - attribute: "residence.type"
-            type: "categorical"
             description: "Only allocate people living in households or boarding schools (not university dorms)"
             values: ["household", "boarding_school"]
 
@@ -120,12 +116,10 @@ eligibility:
 
         filters:
           - attribute: "age"
-            type: "numerical"
             min: 18
             max: 19
 
           - attribute: "residence.type"
-            type: "categorical"
             description: "Only allocate people living in households or boarding schools (not university dorms)"
             values: ["household", "boarding_school"]
 
@@ -141,12 +135,10 @@ eligibility:
 
         filters:
           - attribute: "age"
-            type: "numerical"
             min: 0
             max: 4
 
           - attribute: "residence.type"
-            type: "categorical"
             description: "Only allocate people living in households or boarding schools (not university dorms)"
             values: ["household", "boarding_school"]
 

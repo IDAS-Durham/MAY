@@ -61,7 +61,7 @@ def test_geography_level_checks_are_skipped_when_geography_is_unknown(tmp_path):
 @pytest.mark.parametrize("text, key", [
     ("visitor_eligibility:\n  global_filters:\n    - attribute: age\n      type: ordinal\n      min: 1\n",
      "visitor_eligibility.global_filters[1].type"),
-    ("visitor_eligibility:\n  global_filters:\n    - type: categorical\n      values: [a]\n",
+    ("visitor_eligibility:\n  global_filters:\n    - values: [a]\n",
      "visitor_eligibility.global_filters[1].attribute"),
     ("visitor_eligibility: household\n", "visitor_eligibility"),
 ], ids=["filter_type", "filter_attribute", "not_mapping"])

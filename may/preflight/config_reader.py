@@ -13,6 +13,7 @@ reader whose reads return `FAILED` and record nothing, so one mistake gives one 
 """
 
 import copy
+import difflib
 import os
 
 import yaml
@@ -331,6 +332,22 @@ class ConfigReader:
         if self.failed:
             return FAILED
         return list(self._value)
+
+    def only_keys(self, allowed, messages=None):
+        """True when every written key is in `allowed`; else `FAILED`, with one problem per other key.
+
+        A key in `messages` gets that message; any other gets the closest allowed key as a hint."""
+        if self.failed:
+            return FAILED
+        unknown = [key for key in self._value if key not in allowed]
+        for key in unknown:
+            message = (messages or {}).get(key)
+            if message is None:
+                closest = difflib.get_close_matches(str(key), [str(name) for name in allowed], n=1)
+                hint = f"did you mean {closest[0]}?" if closest else f"give one of {', '.join(sorted(allowed))}"
+                message = f"not a known key; {hint}"
+            self._record(self._child_path(key), message)
+        return FAILED if unknown else True
 
     def keys_as_text(self):
         """Name as written → name read as text; whole numbers read as text.

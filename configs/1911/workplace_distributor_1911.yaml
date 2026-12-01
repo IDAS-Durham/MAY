@@ -54,7 +54,6 @@ venue_selection:
 eligibility:
   global_filters:
     - attribute: "Occode"
-      type: "categorical"
       values: [2, 3, 5, 12, 50]
       # Excluded: Occode 1 (Professional) — 0 people in data
       # Excluded: Occode 4 (Agricultural) — 0 venues with BTCode 4

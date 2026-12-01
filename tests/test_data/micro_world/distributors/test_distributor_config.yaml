@@ -19,9 +19,8 @@ standard_distributor:
   special_cases:
     - condition:
         filters:
-          - attribute: "is_ceo"
-            operator: "=="
-            value: true
+          - attribute: "properties.is_ceo"
+            values: [true]
       allocation_rule:
         match_by:
           - source: "person.ceo_target"
