@@ -305,3 +305,27 @@ def test_execute_runs_the_parsed_strategy_without_loading_a_file():
         )
 
     assert stats == {}
+
+
+def _distributor_without_data():
+    distributor = MagicMock()
+    distributor.household_pattern_vocabulary = set()
+    distributor.categories = []
+    return distributor
+
+
+@pytest.mark.parametrize("steps", [
+    [{"name": "typo", "type": "housheold"}],
+    [{"name": "everyone", "type": "household"}, {"name": "typo", "type": "housheold"}],
+], ids=["unknown first", "unknown after a known step"])
+def test_execute_rejects_an_unknown_step_type_before_any_step_runs(steps):
+    with patch(
+        "may.residence.allocation_strategy._execute_household_step", return_value={}
+    ) as household_step, pytest.raises(HouseholdError) as raised:
+        execute_allocation_strategy(
+            MagicMock(), MagicMock(), _distributor_without_data(),
+            ParsedStrategy("strategy.yaml", {"steps": steps}),
+        )
+
+    assert "typo" in str(raised.value) and "housheold" in str(raised.value)
+    household_step.assert_not_called()

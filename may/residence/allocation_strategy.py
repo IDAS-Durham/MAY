@@ -198,6 +198,7 @@ def execute_allocation_strategy(
         logger.warning("No allocation steps defined in strategy")
         return {}
 
+    _validate_step_types(steps)
     _resolve_pattern_selectors(
         steps,
         household_distributor.household_pattern_vocabulary,
@@ -547,6 +548,22 @@ def _setup_structure_mixture(
         f"Structure mixture loaded: {len(interps_by_pattern)} patterns x "
         f"{len({g for g, _ in shares})} geo units at {geo_level}"
     )
+
+
+def _validate_step_types(steps: List[Dict]) -> None:
+    """Fail loud on a step type the executor cannot run, before any step runs.
+
+    Preflight rejects these, but a strategy built by hand skips preflight.
+    """
+    unknown = {
+        step.get("name", f"Step {position}"): step.get("type")
+        for position, step in enumerate(steps, start=1)
+        if step.get("type") not in STEP_TYPES
+    }
+    if unknown:
+        raise HouseholdError(
+            f"unknown allocation step type(s) {unknown}; expected one of {list(STEP_TYPES)}"
+        )
 
 
 def _validate_step_patterns(steps: List[Dict], vocabulary: set) -> None:
