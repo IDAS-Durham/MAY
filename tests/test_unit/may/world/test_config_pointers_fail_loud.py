@@ -50,7 +50,7 @@ def test_relationship_pipeline_entry_without_a_config_raises():
 # --- #21: the households pointer --------------------------------------------------
 
 
-@pytest.mark.parametrize("absent", ["data_dir", "config_file", "data_file"])
+@pytest.mark.parametrize("absent", ["config_file", "data_file"])
 def test_households_block_names_the_absent_key(absent):
     """
     The old message named `data/households/households.csv`, a path the config never

@@ -4,14 +4,19 @@ import pytest
 
 from may.preflight.config_reader import FAILED, ConfigReader, all_or_failed, wrong_type_message
 from may.preflight.report import Finding, PreflightReport
+from may.preflight.roots import Roots
 
 BLANK_OPTIONAL = "left blank; give a value, or remove the key to use the default"
 QUOTE_HINT = "put it in quotes to use it as text"
 
 
-def reader_over(value, key_path="block", data_dir=None):
+def reader_over(value, key_path="block", folder=None, roots=None):
     report = PreflightReport()
-    return ConfigReader(value, key_path, report, data_dir=data_dir), report
+    return ConfigReader(value, key_path, report, roots=roots, folder=folder), report
+
+
+# A world config at /world with data_root /data.
+WORLD_ROOTS = Roots.for_world_config("/world/config.yaml", data_root="/data")
 
 
 def problems(report):
@@ -48,7 +53,7 @@ LEAF_CASES = [
     ("true_or_false", True, True, "yes", "must be true or false; got text 'yes'"),
     ("whole_number", 3, 3, 2.5, "must be a whole number; got a number 2.5"),
     ("number", 2.5, 2.5, "x", "must be a number; got text 'x'"),
-    ("path", "some/file.csv", "some/file.csv", 2.5,
+    ("path", "/some/file.csv", "/some/file.csv", 2.5,
      f"must be text; got a number 2.5; {QUOTE_HINT}"),
 ]
 LEAF_METHODS = [case[0] for case in LEAF_CASES]
@@ -75,7 +80,7 @@ def test_leaf_absent_required_default_noun(method):
     assert problems(report) == [("block.key", "not set; give a value")]
 
 
-@pytest.mark.parametrize("method", LEAF_METHODS)
+@pytest.mark.parametrize("method", [method for method in LEAF_METHODS if method != "path"])
 def test_leaf_absent_optional_takes_default_silently(method):
     reader, report = reader_over({})
     assert getattr(reader, method)("key", default="fallback") == "fallback"
@@ -107,10 +112,23 @@ def test_leaf_wrong_type(method, _good, _expected, bad, message):
 # --- type rules ------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("method", ["text", "name", "path"])
+@pytest.mark.parametrize("method", ["text", "name"])
 def test_whole_number_accepted_as_text(method):
     reader, report = reader_over({"key": 2021})
     assert getattr(reader, method)("key") == "2021"
+    assert problems(report) == []
+
+
+def test_path_absent_optional_default_is_found_as_if_written():
+    reader, report = reader_over({}, roots=WORLD_ROOTS)
+    assert reader.path("key", default="fallback") == "/world/fallback"
+    assert reader.path("key", default=None) is None
+    assert problems(report) == []
+
+
+def test_path_whole_number_is_a_relative_path():
+    reader, report = reader_over({"key": 2021}, roots=WORLD_ROOTS)
+    assert reader.path("key") == "/world/2021"
     assert problems(report) == []
 
 
@@ -282,29 +300,57 @@ def test_only_keys_on_an_inert_reader_records_nothing():
 # --- path ------------------------------------------------------------------------------
 
 
-def test_path_resolves_roots(monkeypatch):
-    from may.utils import path_resolver as pr
-
-    monkeypatch.setattr(pr, "_resolver", pr.PathResolver("/cfg", "/data", "/out"))
-    reader, _ = reader_over({"key": "${data_root}/file.csv"})
+def test_path_resolves_roots():
+    reader, _ = reader_over({"key": "${data_root}/file.csv"}, roots=WORLD_ROOTS)
     assert reader.path("key") == "/data/file.csv"
+
+
+def test_path_relative_is_joined_to_the_readers_folder():
+    reader, _ = reader_over({"key": "../data/file.csv"}, roots=WORLD_ROOTS, folder="/world/configs")
+    assert reader.path("key") == "/world/data/file.csv"
+
+
+def test_path_relative_defaults_to_the_world_config_folder():
+    reader, _ = reader_over({"key": "file.csv"}, roots=WORLD_ROOTS)
+    assert reader.path("key") == "/world/file.csv"
+
+
+def test_path_unset_root_is_a_problem():
+    reader, report = reader_over({"key": "${data_root}/file.csv"}, roots=Roots.for_world_config("/world/config.yaml"))
+    assert reader.path("key") is FAILED
+    assert problems(report) == [
+        ("block.key", "uses ${data_root}, but data_root is not set; set it in the world config")
+    ]
 
 
 # --- data_dir --------------------------------------------------------------------------
 
 
-def test_data_dir_absent_is_default():
-    reader, report = reader_over({})
-    assert reader.data_dir(default="data/geography") == "data/geography"
+def test_data_dir_absent_is_the_readers_folder():
+    reader, report = reader_over({}, folder="/world/venues")
+    assert reader.data_dir() == "/world/venues"
     assert problems(report) == []
 
 
-def test_data_dir_written_is_resolved(monkeypatch):
-    from may.utils import path_resolver as pr
+def test_data_dir_absent_is_the_given_folder():
+    reader, _ = reader_over({}, folder="/world")
+    assert reader.data_dir(folder="/world/venues") == "/world/venues"
 
-    monkeypatch.setattr(pr, "_resolver", pr.PathResolver("/cfg", "/data", "/out"))
-    reader, _ = reader_over({"data_dir": "${data_root}/mine"})
-    assert reader.data_dir(default="unused") == "/data/mine"
+
+def test_data_dir_written_is_resolved():
+    reader, _ = reader_over({"data_dir": "${data_root}/mine"}, roots=WORLD_ROOTS)
+    assert reader.data_dir() == "/data/mine"
+
+
+def test_relative_data_dir_is_relative_to_the_readers_folder():
+    reader, _ = reader_over({"data_dir": "mine"}, folder="/world")
+    assert reader.data_dir(folder="/elsewhere") == "/world/mine"
+
+
+def test_data_file_without_data_dir_is_relative_to_the_readers_folder(tmp_path):
+    (tmp_path / "people.csv").write_text("")
+    reader, _ = reader_over({"filename": "people.csv"}, folder=str(tmp_path))
+    assert reader.data_file("filename", reader.data_dir()) == [str(tmp_path / "people.csv")]
 
 
 @pytest.mark.parametrize(
@@ -317,7 +363,7 @@ def test_data_dir_written_is_resolved(monkeypatch):
 )
 def test_data_dir_bad_is_failed(written, message):
     reader, report = reader_over({"data_dir": written})
-    assert reader.data_dir(default="data") is FAILED
+    assert reader.data_dir() is FAILED
     assert problems(report) == [("block.data_dir", message)]
 
 
@@ -650,9 +696,9 @@ def test_root_reader_over_bad_value_is_inert(value, message):
     assert problems(report) == [("households", message)]
 
 
-def test_root_reader_keeps_data_dir(tmp_path):
+def test_root_reader_keeps_folder(tmp_path):
     (tmp_path / "a.csv").write_text("x")
-    reader, report = reader_over({}, data_dir=str(tmp_path))
+    reader, report = reader_over({}, folder=str(tmp_path))
     other = reader.root_reader("other", {"file": "a.yaml"})
     (tmp_path / "a.yaml").write_text("k: 1\n")
     assert other.config_file("file").whole_number("k") == 1
@@ -721,22 +767,20 @@ def write(path, text):
 
 def test_config_file_success_reads_inner_keys(tmp_path):
     write(tmp_path / "step.yaml", "eligibility:\n  groups:\n    - {}\n    - filters: null\n")
-    reader, report = reader_over({"config": "step.yaml"}, key_path="timeline[3]",
-                                 data_dir=str(tmp_path))
+    reader, report = reader_over({"config": "step.yaml"}, key_path="timeline[3]", folder=str(tmp_path))
     step = reader.config_file("config")
-    found = os.path.join(str(tmp_path), "step.yaml")
-    assert step.key_path == f"timeline[3].config ({found})"
+    assert step.key_path == "timeline[3].config (step.yaml)"
     step.section("eligibility").items("groups")[1].value("filters")
     step.section("eligibility").items("groups")[1].names("filters")
     assert problems(report) == [
-        (f"timeline[3].config ({found}): eligibility.groups[2].filters",
+        ("timeline[3].config (step.yaml): eligibility.groups[2].filters",
          "left blank; give a value"),
     ]
 
 
 def test_config_file_reader_carries_found_path(tmp_path):
     write(tmp_path / "step.yaml", "a: 1\n")
-    reader, _ = reader_over({"config": "step.yaml"}, data_dir=str(tmp_path))
+    reader, _ = reader_over({"config": "step.yaml"}, folder=str(tmp_path))
     step = reader.config_file("config")
     assert step.found_path == os.path.join(str(tmp_path), "step.yaml")
     assert step.section("a", default={}).found_path is None
@@ -744,7 +788,7 @@ def test_config_file_reader_carries_found_path(tmp_path):
 
 
 def test_config_file_failed_reader_has_no_found_path(tmp_path):
-    reader, _ = reader_over({"config": "missing.yaml"}, data_dir=str(tmp_path))
+    reader, _ = reader_over({"config": "missing.yaml"}, folder=str(tmp_path))
     assert reader.config_file("config").found_path is None
 
 
@@ -761,16 +805,20 @@ def test_config_file_problem_directly_under_file(tmp_path):
     ]
 
 
-def test_config_file_explicit_data_dir(tmp_path):
-    write(tmp_path / "s.yaml", "k: 1\n")
-    reader, report = reader_over({"config": "s.yaml"})
-    assert reader.config_file("config", data_dir=str(tmp_path)).whole_number("k") == 1
+def test_config_file_in_a_file_is_relative_to_that_file(tmp_path):
+    (tmp_path / "steps").mkdir()
+    write(tmp_path / "steps" / "step.yaml", "inner: inner.yaml\n")
+    write(tmp_path / "steps" / "inner.yaml", "k: 1\n")
+    reader, report = reader_over({"config": "steps/step.yaml"}, folder=str(tmp_path))
+    inner = reader.config_file("config").config_file("inner")
+    assert inner.found_path == str(tmp_path / "steps" / "inner.yaml")
+    assert inner.whole_number("k") == 1
     assert problems(report) == []
 
 
 def test_config_file_default_path(tmp_path):
     write(tmp_path / "s.yaml", "k: 1\n")
-    reader, report = reader_over({}, data_dir=str(tmp_path))
+    reader, report = reader_over({}, folder=str(tmp_path))
     assert reader.config_file("config", default="s.yaml").whole_number("k") == 1
     assert problems(report) == []
 
@@ -778,7 +826,7 @@ def test_config_file_default_path(tmp_path):
 @pytest.mark.parametrize(
     "contents, message",
     [
-        (None, "not found; tried {path}"),
+        (None, "not found: {path}"),
         ("a: [unclosed\n", "{path} is not valid YAML at line 2, column 1"),
         (b"\xff\xfe\x00bad", "{path} could not be read: not UTF-8 text"),
         ("", "{path} is empty"),
@@ -810,12 +858,6 @@ def test_config_file_bad_key(tmp_path):
     ]
 
 
-def test_config_file_failed_data_dir_is_inert_silently(tmp_path):
-    reader, report = reader_over({"config": "s.yaml"}, data_dir=FAILED)
-    assert reader.config_file("config").failed
-    assert problems(report) == []
-
-
 def test_root_config_file_reads_the_file_at_an_absolute_key_path(tmp_path):
     write(tmp_path / "step.yaml", "k: null\n")
     reader, report = reader_over({}, key_path="")
@@ -834,7 +876,7 @@ def test_root_config_file_missing_file_is_one_problem_at_the_key_path(tmp_path):
     reader, report = reader_over({}, key_path="")
     step = reader.root_config_file("step.config", path)
     assert step.failed
-    assert problems(report) == [("step.config", f"not found; tried {path}")]
+    assert problems(report) == [("step.config", f"not found: {path}")]
 
 
 def test_root_config_file_reads_a_path_object_as_its_text(tmp_path):
@@ -957,48 +999,6 @@ def test_data_file_default_is_found_and_checked(tmp_path):
     assert problems(report) == [("block.missing", f"not found: {tmp_path / 'b.csv'}")]
 
 
-# --- step_data_file --------------------------------------------------------------------
-
-
-def test_step_data_file_finds_each_path_with_the_lookup_given(tmp_path):
-    write(tmp_path / "a.csv", "x")
-    write(tmp_path / "b.csv", "x")
-    reader, report = reader_over({"one": "a.csv", "many": ["a.csv", "b.csv"]})
-    find = lambda written: str(tmp_path / written)
-    assert reader.step_data_file("one", find) == [str(tmp_path / "a.csv")]
-    assert reader.step_data_file("many", find) == [str(tmp_path / "a.csv"), str(tmp_path / "b.csv")]
-    assert problems(report) == []
-
-
-@pytest.mark.parametrize(
-    "spec, shown", [("", "text ''"), ([], "a list"), (["a.csv", ""], "a list"), ({"a": 1}, "a mapping")]
-)
-def test_step_data_file_bad_shape(tmp_path, spec, shown):
-    reader, report = reader_over({"file": spec})
-    assert reader.step_data_file("file", lambda written: str(tmp_path / written)) is FAILED
-    assert problems(report) == [
-        ("block.file", f"must be a path or a non-empty list of paths; got {shown}")
-    ]
-
-
-def test_step_data_file_folder_and_missing_are_one_problem(tmp_path):
-    (tmp_path / "a_folder").mkdir()
-    reader, report = reader_over({"file": ["a_folder", "b.csv"]})
-    assert reader.step_data_file("file", lambda written: str(tmp_path / written)) is FAILED
-    assert problems(report) == [(
-        "block.file",
-        f"not found: {tmp_path / 'b.csv'}; a folder, not a file: {tmp_path / 'a_folder'}",
-    )]
-
-
-def test_step_data_file_required_and_optional(tmp_path):
-    reader, report = reader_over({})
-    find = lambda written: str(tmp_path / written)
-    assert reader.step_data_file("absent", find, default=None) is None
-    assert reader.step_data_file("required", find, give="a legs table") is FAILED
-    assert problems(report) == [("block.required", "not set; give a legs table")]
-
-
 # --- domain-free -----------------------------------------------------------------------
 
 
@@ -1017,18 +1017,18 @@ def test_reader_has_no_domain_imports():
             imported.update(alias.name for alias in node.names)
     may_imports = {name for name in imported if name and name.startswith("may")}
     assert may_imports <= {
-        "may.preflight.report", "may.utils", "may.utils.path_resolver", "may.utils.yaml_loader"
+        "may.preflight.report", "may.preflight.roots", "may.utils", "may.utils.path_resolver", "may.utils.yaml_loader"
     }
 
 
 def test_config_file_absent_default_none_is_none_silently(tmp_path):
-    reader, report = reader_over({}, data_dir=str(tmp_path))
+    reader, report = reader_over({}, folder=str(tmp_path))
     assert reader.config_file("config", default=None) is None
     assert problems(report) == []
 
 
 def test_config_file_empty_path_is_problem(tmp_path):
-    reader, report = reader_over({"config": ""}, data_dir=str(tmp_path))
+    reader, report = reader_over({"config": ""}, folder=str(tmp_path))
     assert reader.config_file("config").failed
     assert problems(report) == [("block.config", "must not be empty; give a value")]
 
@@ -1091,7 +1091,7 @@ def test_data_file_whole_numbers_written_back_unresolved(tmp_path):
 
 def test_config_file_whole_number_path_written_back(tmp_path):
     write(tmp_path / "2021", "key: 1\n")
-    reader, _ = reader_over({"config": 2021}, data_dir=str(tmp_path))
+    reader, _ = reader_over({"config": 2021}, folder=str(tmp_path))
     reader.config_file("config")
     assert reader.value("config") == "2021"
 
@@ -1109,11 +1109,8 @@ def test_default_not_written_back():
     assert reader.value() == {}
 
 
-def test_path_written_back_unresolved(monkeypatch):
-    from may.utils import path_resolver as pr
-
-    monkeypatch.setattr(pr, "_resolver", pr.PathResolver("/cfg", "/data", "/out"))
-    reader, _ = reader_over({"key": "${data_root}/file.csv"})
+def test_path_written_back_unresolved():
+    reader, _ = reader_over({"key": "${data_root}/file.csv"}, roots=WORLD_ROOTS)
     assert reader.path("key") == "/data/file.csv"
     assert reader.value("key") == "${data_root}/file.csv"
 
@@ -1131,18 +1128,12 @@ def test_root_reader_copies_so_written_config_untouched():
 # --- files a stage opens itself ----------------------------------------------------------
 
 
-def test_root_config_file_finds_the_file_under_a_given_data_dir(tmp_path):
+def test_root_config_file_finds_the_file_in_a_given_folder(tmp_path):
     write(tmp_path / "step.yaml", "k: 1\n")
     reader, report = reader_over({}, key_path="")
-    step = reader.root_config_file("step.config", "step.yaml", data_dir=str(tmp_path))
+    step = reader.root_config_file("step.config", "step.yaml", folder=str(tmp_path))
     assert step.found_path == str(tmp_path / "step.yaml")
     assert step.whole_number("k") == 1
-    assert problems(report) == []
-
-
-def test_root_config_file_failed_data_dir_is_inert_silently():
-    reader, report = reader_over({}, key_path="")
-    assert reader.root_config_file("step.config", "step.yaml", data_dir=FAILED).failed
     assert problems(report) == []
 
 
@@ -1175,12 +1166,4 @@ def test_data_file_listing_one_file_twice_is_a_problem(tmp_path):
     write(tmp_path / "a.csv", "x")
     reader, report = reader_over({"file": ["a.csv", "./a.csv"]})
     assert reader.data_file("file", str(tmp_path)) is FAILED
-    assert problems(report) == [("block.file", f"lists {tmp_path / 'a.csv'} more than once")]
-
-
-def test_step_data_file_listing_one_file_twice_is_a_problem(tmp_path):
-    write(tmp_path / "a.csv", "x")
-    write(tmp_path / "b.csv", "x")
-    reader, report = reader_over({"file": ["a.csv", "b.csv", "a.csv"]})
-    assert reader.step_data_file("file", lambda written: str(tmp_path / written)) is FAILED
     assert problems(report) == [("block.file", f"lists {tmp_path / 'a.csv'} more than once")]

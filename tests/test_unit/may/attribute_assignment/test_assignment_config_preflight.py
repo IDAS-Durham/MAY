@@ -16,6 +16,7 @@ from may.attribute_assignment import assignment_config as assignment_config_modu
 from may.attribute_assignment.assignment_config import AttributeConfigError, ParsedAttributeConfig
 from may.preflight.config_stage import ConfigError
 from may.utils import path_resolver as pr
+from may.preflight.roots import Roots
 from tests.test_unit.may.config_contexts import geography_context
 
 KNOWN_GEOGRAPHY = geography_context()
@@ -585,17 +586,16 @@ def test_whole_number_geo_levels_reach_the_build_as_text(tmp_path):
     assert file_config["key_columns"]["sgu"]["level"] == "1"
 
 
-def test_whole_number_data_file_path_reaches_the_build_as_text(tmp_path, monkeypatch):
+def test_whole_number_data_file_path_reaches_the_build_as_text(tmp_path):
     config = valid_config(tmp_path)
     (tmp_path / "2021").write_text("geo_unit,W\nA,1\n")
-    monkeypatch.chdir(tmp_path)
     geo_file(config)["path"] = 2021
     path = write(tmp_path, config)
 
     parsed, report = AttributeAssignmentConfig.preflight(path, KNOWN_GEOGRAPHY, key_path=KEY_PATH)
 
     assert report.problems == []
-    assert geo_file(parsed.config_mapping)["path"] == "2021"
+    assert geo_file(parsed.config_mapping)["path"] == str(tmp_path / "2021")
 
 def test_several_problems_in_one_file_are_all_reported(tmp_path):
     config = valid_config(tmp_path)
@@ -661,14 +661,16 @@ def test_from_config_builds_a_valid_file(tmp_path):
 
 def test_the_file_is_loaded_once(tmp_path, monkeypatch):
     path = write(tmp_path, valid_config(tmp_path))
-    loads = []
-    real_load = pr.find_config_file
+    from may.preflight import config_reader
 
-    def counting_find(*args, **kwargs):
+    loads = []
+    real_load = config_reader.load_yaml
+
+    def counting_load(*args, **kwargs):
         loads.append(args)
         return real_load(*args, **kwargs)
 
-    monkeypatch.setattr(pr, "find_config_file", counting_find)
+    monkeypatch.setattr(config_reader, "load_yaml", counting_load)
     from_config(path)
 
     assert len(loads) == 1
@@ -702,19 +704,15 @@ def test_the_built_config_assigns_its_attributes_into_the_world(tmp_path):
     world.assign_attributes.assert_called_once_with(built)
 
 
-@pytest.fixture
-def scenario_roots():
-    """Path tokens resolved as `create_world` does, from each scenario's `data_root`."""
-    previous = pr._resolver
-    yield lambda data_root: pr.init(config_root="configs", data_root=data_root, output_root="output")
-    pr._resolver = previous
+# The roots of `configs/2021/config.yaml`, as preflight parses them.
+SCENARIO_2021 = geography_context(
+    levels=None, roots=Roots.for_world_config("configs/2021/config.yaml", data_root="../../data")
+)
 
 
 @pytest.mark.parametrize("path", sorted(glob.glob("configs/2021/attributes/*.yaml")))
-def test_shipped_attribute_configs_pass(path, scenario_roots):
-    scenario_roots("data")
-
-    _, report = AttributeAssignmentConfig.preflight(path, UNKNOWN_GEOGRAPHY, key_path=KEY_PATH)
+def test_shipped_attribute_configs_pass(path):
+    _, report = AttributeAssignmentConfig.preflight(path, SCENARIO_2021, key_path=KEY_PATH)
 
     assert report.problems == []
 

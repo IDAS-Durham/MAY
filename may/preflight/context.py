@@ -1,9 +1,15 @@
 """What earlier config stages parsed, for later stages' checks and the build."""
 
+import os
 from types import MappingProxyType
 from typing import Any, Iterator, Mapping, Optional
 
 from may.preflight.config_stage import ConfigStage
+from may.preflight.roots import Roots
+
+
+# A config built in code has no file; it stands in one of this name in the working dir.
+STAND_IN_CONFIG_NAME = "config.yaml"
 
 
 class StageNotParsed(KeyError):
@@ -26,17 +32,25 @@ class ConfigContext:
     """Immutable, build-ordered map from config stage class to its parsed result.
 
     Present + `None` = the stage failed; not present = never parsed (`StageNotParsed`).
-    Lookup is by exact class. `world_config` is the raw world config, read-only."""
+    Lookup is by exact class. `world_config` is the raw world config, read-only. `roots` are
+    its parsed roots; a context built in code without them stands in a world config in the
+    working dir."""
 
-    __slots__ = ("_results", "_world_config")
+    __slots__ = ("_results", "_world_config", "_roots")
 
-    def __init__(self, world_config: Optional[Mapping] = None, results: Optional[Mapping] = None):
+    def __init__(
+        self,
+        world_config: Optional[Mapping] = None,
+        results: Optional[Mapping] = None,
+        roots: Optional[Roots] = None,
+    ):
         checked_results = {}
         for stage, result in (results or {}).items():
             _check_stage_key(stage)
             checked_results[stage] = result
         object.__setattr__(self, "_results", checked_results)
         object.__setattr__(self, "_world_config", MappingProxyType(dict(world_config or {})))
+        object.__setattr__(self, "_roots", roots)
 
     def __setattr__(self, name, value):
         raise AttributeError("ConfigContext is immutable; use with_result")
@@ -47,6 +61,14 @@ class ConfigContext:
     @property
     def world_config(self) -> Mapping:
         return self._world_config
+
+    @property
+    def roots(self) -> Roots:
+        """The world config's roots; for a context built in code without them, those of a
+        stand-in world config in the working dir at the time of asking."""
+        if self._roots is None:
+            return Roots.for_world_config(os.path.join(os.getcwd(), STAND_IN_CONFIG_NAME))
+        return self._roots
 
     def __getitem__(self, stage: type) -> Any:
         _check_stage_key(stage)
@@ -66,4 +88,6 @@ class ConfigContext:
         _check_stage_key(stage)
         if stage in self._results:
             raise ValueError(f"{stage.__name__} is already in this config context")
-        return ConfigContext(world_config=self._world_config, results={**self._results, stage: result})
+        return ConfigContext(
+            world_config=self._world_config, results={**self._results, stage: result}, roots=self._roots
+        )

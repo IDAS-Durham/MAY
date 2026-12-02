@@ -51,7 +51,8 @@ CATEGORY_TYPES = ("numerical", "categorical")
 class HouseholdConfig:
     """A checked `households` block: resolved paths and the parsed household config.
 
-    ``rules_path`` is ``None`` when `rules_file` is unset or empty (relationship rules
+    ``rules_path`` and ``rules`` (the rules mapping, same-category ``csv_path`` lists
+    absolute) are ``None`` when `rules_file` is unset or empty (relationship rules
     disabled). ``data_file`` is the list of absolute paths, each checked to exist.
     """
 
@@ -59,28 +60,27 @@ class HouseholdConfig:
     config_path: str
     config: Dict[str, Any]
     rules_path: Optional[str]
+    rules: Optional[Dict[str, Any]]
     data_file: List[str]
     column_policy: str
 
 
 def parse_households(reader: ConfigReader, context) -> HouseholdConfig:
     """The `households` block at `reader` and its YAML files; `FAILED` when any of it has
-    a problem. Every path is required: defaulting one would point every scenario at one
-    scenario's layout. Loads no household data."""
+    a problem. Every file is required: defaulting one would point every scenario at one
+    scenario's layout. Without `data_dir`, data files are relative to the world config.
+    Loads no household data."""
     problems_before = reader.problem_count
-    data_dir = reader.name("data_dir", give="the households data directory")
-    if data_dir is not FAILED:
-        data_dir = pr.resolve(data_dir)
+    data_dir = reader.data_dir(give="the households data directory")
 
-    config_reader = reader.config_file(
-        "config_file", data_dir=data_dir, give="a path to the household config YAML"
-    )
+    config_reader = reader.config_file("config_file", give="a path to the household config YAML")
     if not config_reader.failed:
         _check_household_config(config_reader)
 
     rules_path = None
+    rules = None
     rules_reader = reader.config_file(
-        "rules_file", data_dir=data_dir, default=None, give="a path to the relationship rules YAML",
+        "rules_file", default=None, give="a path to the relationship rules YAML",
         allow_empty=True,
     )
     if rules_reader is None:
@@ -90,8 +90,10 @@ def parse_households(reader: ConfigReader, context) -> HouseholdConfig:
         reader.warning(f"{rules_reader.found_path} is empty; relationship rules disabled", at="rules_file")
     elif not rules_reader.failed:
         rules_path = rules_reader.found_path
+        rules = rules_reader.value()
+        _check_same_category_paths(rules_reader)
 
-    # Without data_dir (its own problem) only the shape can be checked.
+    # A failed data_dir (its own problem) leaves only the shape to check.
     data_paths = reader.data_file(
         "data_file", data_dir, give="a path or a list of paths to household CSVs"
     )
@@ -104,9 +106,25 @@ def parse_households(reader: ConfigReader, context) -> HouseholdConfig:
         config_path=config_reader.found_path,
         config=config_reader.value(),
         rules_path=rules_path,
+        rules=rules,
         data_file=data_paths,
         column_policy=column_policy,
     )
+
+
+def _check_same_category_paths(rules_reader: ConfigReader) -> None:
+    """Each same-category source's `csv_path`, relative to the rules file, written back
+    found for the build. Only the paths are checked here."""
+    sources = rules_reader.items("same_category_sources", default=None)
+    if sources is None:
+        single = rules_reader.section("same_category_source", default=None)
+        sources = None if single is None else [single]
+    for source in [] if sources is None or sources is FAILED else sources:
+        if source.failed:
+            continue
+        paths = source.data_file("csv_path", source.folder, give="a CSV path or a list of them")
+        if paths is not FAILED:
+            source.value()["csv_path"] = paths
 
 
 def _check_household_config(reader: ConfigReader) -> None:
@@ -215,7 +233,7 @@ class HouseholdDistributor:
 
         self.relationship_rules = RelationshipRulesValidator(
             categories=self.categories,
-            config_file=household_config.rules_path or "",
+            config=household_config.rules,
             geography=self.geography,
         )
 

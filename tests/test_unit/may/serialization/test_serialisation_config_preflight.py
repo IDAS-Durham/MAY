@@ -1,10 +1,13 @@
 """Serialisation block checks: every malformed key is found before the build."""
 
+import os
+
 import pytest
 import yaml
 
 from may.geography.venue_manager import VenueConfig, VenueManager
 from may.preflight.context import StageNotParsed
+from may.preflight.roots import Roots
 from may.serialization.world_serializer import WorldSerializer
 from may.utils import path_resolver
 from tests.test_unit.may.config_contexts import geography_context
@@ -37,11 +40,11 @@ def venue_config(venue_paths=None):
     )
 
 
-def venue_context(config="no venue files"):
+def venue_context(config="no venue files", roots=None):
     """Context with geography and a `VenueConfig`; `config=None` = venues failed."""
     if config == "no venue files":
         config = venue_config()
-    return geography_context(extra_results={VenueManager: config})
+    return geography_context(extra_results={VenueManager: config}, roots=roots)
 
 
 def preflight(serialisation_block, context=None):
@@ -64,9 +67,9 @@ def test_clean_block_has_empty_report_and_parsed_settings():
     settings, report = preflight(block())
     assert report.problems == [] and report.warnings == []
     assert settings.enabled is True
-    assert settings.schema_path == SCHEMA_2021
+    assert settings.schema_path == os.path.abspath(SCHEMA_2021)
     assert settings.schema is not None
-    assert settings.output_dir == "output/2021"
+    assert settings.output_dir == os.path.abspath("output/2021")
     assert settings.filename == "world_state.h5"
 
 
@@ -130,10 +133,12 @@ class TestConfigFile:
         assert "nowhere/schema.yaml" in report.problems[0].message
 
     def test_config_root_template_resolves(self):
-        path_resolver.init("configs/2021", None, "output")
-        settings, report = preflight(block(config_file="${config_root}/serialization_config.yaml"))
+        roots = Roots.for_world_config("configs/2021/config.yaml")
+        settings, report = preflight(
+            block(config_file="${config_root}/serialization_config.yaml"), venue_context(roots=roots)
+        )
         assert report.problems == []
-        assert settings.schema_path == SCHEMA_2021
+        assert settings.schema_path == os.path.abspath(SCHEMA_2021)
 
     @pytest.mark.parametrize(
         "text, expected",
@@ -175,18 +180,22 @@ class TestOutput:
     def test_whole_number_read_as_text(self):
         settings, report = preflight(block(output_dir=2021))
         assert report.problems == []
-        assert settings.output_dir == "2021"
+        assert settings.output_dir == os.path.abspath("2021")
 
     def test_absent_takes_defaults(self):
         settings, report = preflight({"config_file": SCHEMA_2021})
         assert report.problems == []
-        assert settings.output_dir == "."
+        assert settings.output_dir == os.path.abspath(".")
         assert settings.filename == "world_state.h5"
 
-    def test_output_root_template_resolves(self):
-        path_resolver.init("configs/2021", None, "output")
-        settings, _ = preflight(block(output_dir="${output_root}/2021"))
-        assert settings.output_dir == "output/2021"
+    def test_output_root_template_resolves(self, tmp_path):
+        roots = Roots.for_world_config(tmp_path / "config.yaml")
+        settings, report = preflight(
+            block(config_file=os.path.abspath(SCHEMA_2021), output_dir="${output_root}/2021"),
+            venue_context(roots=roots),
+        )
+        assert report.problems == []
+        assert settings.output_dir == str(tmp_path / "output" / "2021")
 
     def test_every_block_problem_reported_together(self):
         _, report = preflight(block(config_file=None, output_dir=3.5, filename=[]))
@@ -201,10 +210,10 @@ class TestOutput:
 
 @pytest.mark.parametrize("config_dir", ["configs/2021", "configs/1911"])
 def test_repo_blocks_are_clean(config_dir):
-    path_resolver.init(config_dir, None, "output")
     with open(f"{config_dir}/config.yaml") as config_file:
         serialisation_block = yaml.safe_load(config_file)["serialization"]
-    _, report = preflight(serialisation_block)
+    roots = Roots.for_world_config(f"{config_dir}/config.yaml")
+    _, report = preflight(serialisation_block, venue_context(roots=roots))
     assert report.problems == [] and report.warnings == []
 
 

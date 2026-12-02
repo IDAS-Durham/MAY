@@ -36,7 +36,7 @@ def block_for(data_dir, config_text=CATEGORIES + DEMOTION, **overrides):
     (data_dir / "households.csv").write_text("geo_unit\n")
     block = {
         "data_dir": str(data_dir),
-        "config_file": "households.yaml",
+        "config_file": str(data_dir / "households.yaml"),
         "data_file": "households.csv",
     }
     block.update(overrides)
@@ -51,9 +51,10 @@ def build(block):
 
 def build_residence(block):
     """The residence step built over `block`, its strategy file beside the household files."""
-    (pathlib.Path(block["data_dir"]) / "strategy.yaml").write_text("enabled: false\n")
+    strategy_path = pathlib.Path(block["data_dir"]) / "strategy.yaml"
+    strategy_path.write_text("enabled: false\n")
     context = geography_context(world_config={"households": block})
-    return AllocationStrategy.from_config("strategy.yaml", context, key_path="timeline.steps[1].config")
+    return AllocationStrategy.from_config(str(strategy_path), context, key_path="timeline.steps[1].config")
 
 
 def test_problems_raise_household_error_with_every_line(data_dir):
@@ -81,9 +82,9 @@ def test_warnings_are_logged_at_warning(data_dir, caplog):
     assert "relationship rules disabled" in warning_records[0].getMessage()
 
 
-def test_rules_file_in_data_dir_reaches_validator(data_dir):
+def test_rules_file_reaches_validator(data_dir):
     (data_dir / "rules.yaml").write_text("enabled: true\n")
-    distributor = build(block_for(data_dir, rules_file="rules.yaml"))
+    distributor = build(block_for(data_dir, rules_file=str(data_dir / "rules.yaml")))
     assert distributor.relationship_rules.enabled
 
 
@@ -114,5 +115,5 @@ def test_whole_number_category_name_keeps_its_demotion_priority(data_dir):
 
 def test_empty_rules_file_disables_validator(data_dir):
     (data_dir / "rules.yaml").write_text("# nothing\n")
-    distributor = build(block_for(data_dir, rules_file="rules.yaml"))
+    distributor = build(block_for(data_dir, rules_file=str(data_dir / "rules.yaml")))
     assert not distributor.relationship_rules.enabled

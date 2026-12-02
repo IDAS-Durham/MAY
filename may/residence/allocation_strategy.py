@@ -5,7 +5,6 @@ Executes both household and venue allocations in a single YAML-defined sequence.
 """
 
 import csv
-import os
 import logging
 import operator
 from dataclasses import dataclass
@@ -55,8 +54,7 @@ class AllocationStrategy(ConfigStage):
     """The `residence_allocation` timeline step: the world config's `households` block
     and one allocation-strategy YAML.
 
-    The strategy file is found with `find_config_file(path, households.data_dir)`; there
-    is no default path. A `households` problem skips the strategy, whose lookup needs it."""
+    The strategy file is relative to the file naming it; there is no default path. A `households` problem skips the strategy, whose lookup needs it."""
 
     display_name = "Residence"
     config_error = ResidenceConfigError
@@ -75,9 +73,7 @@ class AllocationStrategy(ConfigStage):
         households = parse_households(households_reader, context)
         if households is FAILED:
             return None
-        strategy_reader = reader.root_config_file(
-            reader.key_path, reader.value(), give="a path to a YAML file", data_dir=households.data_dir
-        )
+        strategy_reader = reader.root_config_file(reader.key_path, reader.value(), give="a path to a YAML file")
         if strategy_reader.failed:
             return None
         return ParsedResidence(households, parse_strategy(strategy_reader, context))
@@ -147,16 +143,16 @@ def _check_mixture(reader, steps, context):
         return
     if check_geo_level(mixture, "geo_level", context) is None:
         mixture.problem("not set; give a geo level name", at="geo_level")
-    mixture_file = mixture.value("file")
-    if not mixture_file:
-        mixture.problem("not set", at="file")
+    # Relative to the strategy file; written back found, for the build.
+    path = mixture.path("file", give="the mixture shares CSV")
+    if path is FAILED:
         return
-    if not isinstance(mixture_file, str):
-        mixture.problem(f"must be a file path; got {mixture_file!r}", at="file")
+    try:
+        pr.check_data_files([path])
+    except pr.DataFileNotFoundError as error:
+        mixture.problem(str(error), at="file")
         return
-    path = pr.resolve(mixture_file)
-    if not os.path.exists(path):
-        mixture.problem(f"{path} not found", at="file")
+    mixture.value()["file"] = path
 
 
 def execute_allocation_strategy(
@@ -482,9 +478,7 @@ def _setup_structure_mixture(
         household_distributor.structure_mixture = None
         return
 
-    path = pr.resolve(mixture_cfg.get("file", ""))
-    if not path or not os.path.exists(path):
-        raise HouseholdError(f"mixture.file not found: {path!r}")
+    path = mixture_cfg["file"]
     geo_level = mixture_cfg.get("geo_level")
     if geo_level not in household_distributor.geography.levels:
         raise HouseholdError(

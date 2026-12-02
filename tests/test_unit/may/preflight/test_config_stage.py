@@ -129,7 +129,7 @@ class ReadsFile(ConfigStage):
 
 
 class OpensOwnFile(ConfigStage):
-    """A step stage whose file is found under a data dir it reads from the world config."""
+    """A step stage whose file is found in a folder it reads from the world config."""
 
     display_name = "Opens own file"
     config_error = ToyConfigError
@@ -138,8 +138,8 @@ class OpensOwnFile(ConfigStage):
 
     @classmethod
     def parse(cls, reader, context):
-        data_dir = context.world_config.get("data_dir")
-        step = reader.root_config_file(reader.key_path, reader.value(), data_dir=data_dir)
+        folder = context.world_config.get("folder")
+        step = reader.root_config_file(reader.key_path, reader.value(), folder=folder)
         if step.failed:
             return None
         return {"size": step.whole_number("size"), "found": step.found_path}
@@ -492,7 +492,7 @@ def test_file_stage_needs_a_key_path(tmp_path):
 
 def test_stage_opening_its_own_file_gets_the_written_path(tmp_path):
     (tmp_path / "step.yaml").write_text("size: 3\n")
-    context = ConfigContext(world_config={"data_dir": str(tmp_path)})
+    context = ConfigContext(world_config={"folder": str(tmp_path)})
 
     result, report = OpensOwnFile.preflight("step.yaml", context, key_path="step.config")
 
@@ -502,9 +502,9 @@ def test_stage_opening_its_own_file_gets_the_written_path(tmp_path):
 
 def test_stage_opening_its_own_file_keys_findings_under_the_found_file(tmp_path):
     (tmp_path / "step.yaml").write_text("other: 1\n")
-    context = ConfigContext(world_config={"data_dir": str(tmp_path)})
+    context = ConfigContext(world_config={"folder": str(tmp_path)})
 
     result, report = OpensOwnFile.preflight("step.yaml", context, key_path="step.config")
 
     assert result is None
-    assert keys(report.problems) == [f"step.config ({tmp_path / 'step.yaml'}): size"]
+    assert keys(report.problems) == ["step.config (step.yaml): size"]

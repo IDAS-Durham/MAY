@@ -7,6 +7,7 @@ Nothing here names a stage, a key or a domain error.
 """
 
 import logging
+import os
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
@@ -80,23 +81,28 @@ class ConfigStage(ABC):
 
     @classmethod
     def preflight(
-        cls, config, context: "ConfigContext", key_path: Optional[str] = None
+        cls, config, context: "ConfigContext", key_path: Optional[str] = None, folder: Optional[str] = None
     ) -> Tuple[Any, PreflightReport]:
         """`(parsed result, report)`; the result is `None` when the report has any problem.
 
         A blank or non-mapping `config` is one problem at the root key path. For a
         `config_is_file` stage, `config` is the file's path and `key_path` the key naming it;
         a file that cannot be loaded is one problem there. An `opens_own_config_file` stage's
-        parse gets a reader over the written path at `key_path`."""
+        parse gets a reader over the written path at `key_path`. A relative file path is
+        relative to `folder=` (the folder of the file naming it), else the working dir."""
         root_key_path = key_path if key_path is not None else cls.config_key
         if root_key_path is None:
             raise TypeError(f"{cls.__name__} has no config_key; pass key_path")
         report = PreflightReport()
-        root = ConfigReader({}, "", report)
+        # A file path given in code is relative to the working dir.
+        file_folder = os.getcwd() if folder is None else folder
+        root = ConfigReader({}, "", report, context.roots)
         if cls.opens_own_config_file:
-            reader = ConfigReader(config, root_key_path, report)
+            reader = ConfigReader(config, root_key_path, report, context.roots, file_folder)
         elif cls.config_is_file:
-            reader = root.root_config_file(root_key_path, config, give="a path to a YAML file")
+            reader = root.root_config_file(
+                root_key_path, config, give="a path to a YAML file", folder=file_folder
+            )
         else:
             reader = root.root_reader(root_key_path, config)
         if reader.failed:

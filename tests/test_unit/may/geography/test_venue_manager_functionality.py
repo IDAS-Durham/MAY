@@ -234,7 +234,7 @@ class TestResidenceHelpers:
             "    is_residence: false\n"
         )
         vm = VenueManager.from_config(
-            {"data_dir": str(venues_dir), "config_file": "config.yaml"},
+            {"data_dir": str(venues_dir), "config_file": str(venues_dir / "config.yaml")},
             geography_context(levels=geo.levels),
             geography=geo,
         )

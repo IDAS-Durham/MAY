@@ -21,7 +21,7 @@ def geography():
 @pytest.fixture
 def venue_manager(geography):
     vm = VenueManager.from_config(
-        {"data_dir": "tests/test_data/micro_world/venues", "config_file": "test_venues_config.yaml"},
+        {"data_dir": "tests/test_data/micro_world/venues", "config_file": "tests/test_data/micro_world/venues/test_venues_config.yaml"},
         geography_context(levels=geography.levels),
         geography=geography,
     )
@@ -41,7 +41,7 @@ def distributor(geography, population_manager, venue_manager):
     distributor = build_household_distributor(
         {
             "data_dir": "tests/test_data/micro_world/households",
-            "config_file": "test_households_config.yaml",
+            "config_file": "tests/test_data/micro_world/households/test_households_config.yaml",
             "data_file": "households.csv",
         },
         geography=geography,

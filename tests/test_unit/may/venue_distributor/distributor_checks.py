@@ -1,7 +1,12 @@
 """Plain helpers running a distributor class's `parse`, or the whole `DistributorStep`."""
 
+from pathlib import Path
+
+import yaml
+
 from may.preflight.config_reader import ConfigReader
 from may.preflight.report import PreflightReport
+from may.preflight.roots import Roots
 from may.venue_distributor import DistributorConfigError, DistributorStep
 from tests.test_unit.may.config_contexts import geography_context
 
@@ -104,10 +109,20 @@ def write(tmp_path, text, name="distributor.yaml"):
     return str(path)
 
 
-def parse_report(distributor_class, path, context=UNKNOWN_GEOGRAPHY):
-    """The report from loading `path` as a step file and running `distributor_class.parse` on it."""
+def shipped_roots(step_path):
+    """Roots of the shipped world config `configs/<scenario>/config.yaml` a shipped step
+    config at `step_path` belongs to."""
+    world_config = Path("configs") / Path(step_path).parts[1] / "config.yaml"
+    with open(world_config, encoding="utf-8") as stream:
+        data_root = yaml.safe_load(stream).get("data_root")
+    return Roots.for_world_config(world_config, data_root=data_root)
+
+
+def parse_report(distributor_class, path, context=UNKNOWN_GEOGRAPHY, roots=None):
+    """The report from loading `path` as a step file and running `distributor_class.parse` on
+    it; `roots` the world config's (default: a stand-in in the working dir)."""
     report = PreflightReport()
-    reader = ConfigReader({}, "", report).root_config_file(KEY_PATH, path)
+    reader = ConfigReader({}, "", report, roots).root_config_file(KEY_PATH, str(Path(path).absolute()))
     if not reader.failed:
         distributor_class.parse(reader, context)
     return report

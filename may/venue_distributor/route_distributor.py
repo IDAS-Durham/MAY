@@ -31,7 +31,7 @@ from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
 import pandas as pd
 
-from .base_distributor import BaseDistributor, check_venue_type, resolve_data_path
+from .base_distributor import BaseDistributor, check_venue_type
 from may.geography.geography import check_geo_level
 from may.preflight.config_reader import FAILED, all_or_failed
 from may.utils.attribute_access import get_attribute
@@ -145,12 +145,8 @@ class RouteDistributor(BaseDistributor):
 
     @staticmethod
     def _parse_legs_table(reader):
-        """The routing table's paths, found against the config's location; required."""
-        return reader.step_data_file(
-            "legs_table",
-            lambda path: resolve_data_path(path, reader.found_path),
-            give="the routing table, or a pool_rule",
-        )
+        """The routing table's paths, relative to the step config; required."""
+        return reader.data_file("legs_table", reader.folder, give="the routing table, or a pool_rule")
 
     @staticmethod
     def _numbers(section, names):

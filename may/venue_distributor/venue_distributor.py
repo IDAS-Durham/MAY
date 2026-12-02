@@ -10,7 +10,7 @@ to venues based on flexible rules including:
 """
 
 from .distributor_settings import parse_fallback, parse_filters
-from .base_distributor import BaseDistributor, check_venue_type, each, resolve_data_path
+from .base_distributor import BaseDistributor, check_venue_type, each
 from ._allocation import VenueAllocation
 from ._attribute_check import (
     filter_paths,
@@ -96,7 +96,7 @@ class VenueDistributor(BaseDistributor):
         if enabled is not FAILED and enabled:
             for group in each(priority.items("groups", default=None)):
                 if isinstance(group.value("probability_config"), dict):
-                    cls._check_probability_config(group.section("probability_config"), reader.found_path)
+                    cls._check_probability_config(group.section("probability_config"))
         if shared_settings is FAILED:
             return FAILED
         own_settings = dict(special_cases=special_cases, allocation_choices=allocation_choices, fallback=fallback)
@@ -126,8 +126,9 @@ class VenueDistributor(BaseDistributor):
         return fields
 
     @staticmethod
-    def _check_probability_config(probability, config_path):
-        """A file-based probability gate: no retired keys, both settings set, files present (not opened)."""
+    def _check_probability_config(probability):
+        """A file-based probability gate: no retired keys, both settings set, files present (not
+        opened). The files, relative to the step config, are written back found, for the build."""
         if probability.value("type") != "file":
             return
         for retired_key in RETIRED_PROBABILITY_KEYS:
@@ -137,9 +138,9 @@ class VenueDistributor(BaseDistributor):
                     at=retired_key,
                 )
         probability.name("probability_column", give="the CSV column holding the probability")
-        probability.step_data_file(
-            "file_path", lambda path: resolve_data_path(path, config_path), give="a CSV path or a list of them"
-        )
+        paths = probability.data_file("file_path", probability.folder, give="a CSV path or a list of them")
+        if paths is not FAILED:
+            probability.value()["file_path"] = paths
 
     @classmethod
     def _parse_special_cases(cls, reader):
@@ -257,10 +258,7 @@ class VenueDistributor(BaseDistributor):
             if cache_key in self.probability_cache:
                 continue
 
-            paths = [
-                self._resolve_probability_path(p)
-                for p in as_path_list(file_path, f"{label}.file_path")
-            ]
+            paths = as_path_list(file_path, f"{label}.file_path")
             df = load_stacked_csv(
                 paths, label=label, key_column=lookup_column, column_policy="strict"
             )
@@ -285,14 +283,6 @@ class VenueDistributor(BaseDistributor):
                 f"{label}: loaded {len(df)} probabilities from column "
                 f"'{probability_column}' across {len(paths)} file(s)"
             )
-
-    def _resolve_probability_path(self, file_path):
-        if not self.config_path:
-            logger.warning(
-                f"Cannot resolve relative path '{file_path}' for a probability "
-                f"file without a config path. Assuming absolute path."
-            )
-        return resolve_data_path(file_path, self.config_path)
 
     def _check_probability_coverage(self, world):
         """

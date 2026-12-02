@@ -26,7 +26,6 @@ from may.utils.age_bands import parse_age_band
 from .base_distributor import BaseDistributor, each
 from may.population import Subset
 from may.preflight.config_reader import FAILED, all_or_failed
-from may.utils import path_resolver as pr
 from may.utils.stacked_input import StackedInputError, load_stacked_csv
 from may.venue_distributor._attribute_check import (
     filter_paths,
@@ -132,7 +131,9 @@ class MultiVenueDistributor(BaseDistributor):
     def _parse_participation_filter(participation_filter):
         """The participation filter with every key present; its CSV exists (not opened), its rows
         match known ways and a probability column is named."""
-        data_files = participation_filter.step_data_file("data_file", pr.resolve, give="the participation CSV path")
+        data_files = participation_filter.data_file(
+            "data_file", participation_filter.folder, give="the participation CSV path"
+        )
         probability_column = participation_filter.section("probability_column", default=None)
         if probability_column is None or probability_column.failed or not (
             "column_template" in probability_column.keys() or "column_name" in probability_column.keys()

@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from may.residence.relationship_rules import RelationshipRulesValidator
+from may.utils.yaml_loader import load_yaml
 
 
 def _rules_file(tmp_path, roles):
@@ -38,12 +39,12 @@ def _rules_file(tmp_path, roles):
 
 def test_a_repeated_role_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="exactly 2 different roles"):
-        RelationshipRulesValidator(categories=[], config_file=_rules_file(tmp_path, ["role_A", "role_A"]))
+        RelationshipRulesValidator(categories=[], config=load_yaml(_rules_file(tmp_path, ["role_A", "role_A"])))
 
 
 def test_two_different_roles_still_load(tmp_path):
     validator = RelationshipRulesValidator(
-        categories=[], config_file=_rules_file(tmp_path, ["role_A", "role_B"])
+        categories=[], config=load_yaml(_rules_file(tmp_path, ["role_A", "role_B"]))
     )
 
     assert len(validator.rules) == 1
@@ -51,12 +52,12 @@ def test_two_different_roles_still_load(tmp_path):
 
 def test_a_role_outside_the_rule_is_still_rejected(tmp_path):
     with pytest.raises(ValueError, match="exactly 2 different roles"):
-        RelationshipRulesValidator(categories=[], config_file=_rules_file(tmp_path, ["role_A", "role_Z"]))
+        RelationshipRulesValidator(categories=[], config=load_yaml(_rules_file(tmp_path, ["role_A", "role_Z"])))
 
 
 def test_three_roles_are_still_rejected(tmp_path):
     with pytest.raises(ValueError, match="exactly 2 different roles"):
         RelationshipRulesValidator(
             categories=[],
-            config_file=_rules_file(tmp_path, ["role_A", "role_B", "role_A"]),
+            config=load_yaml(_rules_file(tmp_path, ["role_A", "role_B", "role_A"])),
         )

@@ -152,18 +152,20 @@ Paths in the configs are not written out in full. Three variables are declared a
 the top of `config.yaml` and substituted everywhere:
 
 ```yaml
-# config_root: /absolute/path/to/configs/2021   # optional; defaults to this file's directory
-data_root: data                                  # set to an absolute path for collaboration
-# output_root: /absolute/path/to/output          # optional; defaults to {CWD}/output
+# config_root: /absolute/path/to/configs/2021  # optional; defaults to this file's directory
+data_root: ../../data                             # relative to this file; or an absolute path
+output_root: ../../output                         # optional; defaults to this file's output/ folder
 ```
 
 | Variable | Default | Used for |
 |---|---|---|
 | `${config_root}` | the directory holding `config.yaml` | Pointers to the other YAMLs (`${config_root}/venues/venues_config.yaml`). |
-| `${data_root}` | `data` | Every CSV path (`${data_root}/geography`). |
-| `${output_root}` | `{CWD}/output` | Where the HDF5 and debug files land. |
+| `${data_root}` | none: using `${data_root}` unset is a problem | Every CSV path (`${data_root}/geography`). |
+| `${output_root}` | `output/` next to `config.yaml` | Where the HDF5 and debug files land. |
 
-Set `data_root` to an absolute path when several people share one data directory.
+A relative root is relative to the folder holding `config.yaml`, not to where you
+run the command. Set `data_root` to an absolute path when several people share one
+data directory.
 Every example below shows the real form used in the shipped configs, so what you
 read here matches what you see when you open the file.
 
@@ -173,14 +175,14 @@ The rest of `config.yaml` divides into the sections that follow.
 
 | Key | What it does |
 |---|---|
-| `data_dir` | Base folder the file paths below resolve against. |
+| `data_dir` | Base folder the file paths below resolve against; relative to this config file. Omit it to resolve them against this config file's folder. |
 | `hierarchy_file` | The hierarchy CSV. Takes a single path, or a list of paths that the engine stacks into one table (the UK build lists one file per nation). |
 | `coord_files` | Mapping of level → coordinate CSV(s), same path-or-list rule. Omit a level to load it without coordinates. |
 | `levels` | Names of the geographical hierarchy levels, smallest → largest. The UK build uses `["SGU", "MGU", "LGU", "XLGU"]` (Output Area → MSOA → Local Authority → Region/Nation). |
 | `load_all` | `true` to build the entire dataset, `false` to use the filter below. |
 | `filter.level` | Which level the filter applies to (`SGU`, `MGU`, `LGU`, `XLGU`). |
 | `filter.codes` | Inline list of codes to include (small lists). |
-| `filter.file` | Path to a text file with one code per line (large lists). |
+| `filter.file` | Path to a text file with one code per line (large lists); a data file, under `data_dir`. |
 
 When several files are listed, they must all exist and share the same columns, and no
 unit may appear in two files. Any violation stops the run with a message naming the
@@ -401,7 +403,7 @@ Catalogue of all venue types. Every entry sits under a single top-level
 venue_types:
   hospital:
     enabled: true                     # set false to skip this venue type entirely
-    filename:                         # one path, or a list to stack; under data/venues/
+    filename:                         # one path, or a list to stack; under venues.data_dir
       - medical/hospitals/EW_hospitals.csv
       - medical/hospitals/SCT_hospitals.csv
       - medical/hospitals/NI_hospitals.csv
@@ -1233,13 +1235,14 @@ may place people differently:
 | `venue_selection.max_distance`  | `10`                | none, so `relax_distance` did not widen it |
 
 Keys that used to pass preflight unchecked are now checked, and a wrong kind of value
-is a problem: filter `min`/`max`/`value`/`values`; `eligibility.exclude` (only
+is a problem: filter `min`/`max`/`values` (filter rules: §12.6); `eligibility.exclude` (only
 `households` is allowed); `require_unassigned`; priority group keys;
 `required_person_attributes`; match attribute venue rules; special-case
 `condition.filters`; single_venue's `allocation` choices; `fallback.relax_params`.
 An empty `search_limits: []` is a problem.
 
-A filter bound written as `null` (`min: null`) means no bound.
+A blank filter bound (`min:` or `min: null`) is a problem; remove the key for no
+bound (§12.6).
 
 ### 11.10 One bad list item hides the checks that need the whole list
 
@@ -1469,3 +1472,109 @@ Before, text in a `min`/`max` filter stopped the step part-way through, or for
 large groups (over 1000 people) passed number-like text and stopped on anything
 else, so the same data could pass, fail or stop depending on group size. Blank
 text passed `present: true`.
+
+## 13. Paths: relative to the file they are written in
+
+The rule is being applied key by key; this section grows as it reaches more keys.
+
+### 13.1 Roots
+
+A relative `data_root`, `config_root` or `output_root` is relative to the world
+config's folder, not the folder you run from. `output_root` now defaults to
+`output/` next to the world config (was `output/` in the working folder). The
+shipped 2021 configs set `data_root: ../../data` and `output_root: ../../output`,
+so the build reads and writes the same places as before, from any folder.
+
+Using `${data_root}` with `data_root` unset, or an unknown `${name}`, is a problem
+at the key that uses it:
+
+```text
+geography.data_dir: uses ${data_root}, but data_root is not set; set it in the world config
+venues.config_file: uses ${dataroot}, not a known root; give one of ${config_root}, ${data_root}, ${output_root}
+```
+
+### 13.2 Config files
+
+`venues.config_file`, `households.config_file`, `households.rules_file` and
+`serialization.config_file` are relative to the file they are written in. They are
+no longer looked for in the working folder or under the block's `data_dir`:
+
+```yaml
+# configs/1911/config.yaml
+venues:
+  config_file: "venues_config.yaml"        # was "configs/1911/venues_config.yaml"
+```
+
+A missing file names the full path tried:
+
+```text
+before:  venues.config_file: not found; tried a, b
+after:   venues.config_file: not found: /home/me/MAY/configs/1911/venues_config.yaml
+```
+
+### 13.3 `data_dir` and data files
+
+`data_dir` is relative to the file it is written in. Data files (`hierarchy_file`,
+`coord_files`, `filter.file`, population files, households `data_file`, venue
+`filename`) are relative to `data_dir`. Without `data_dir` they are relative to
+the file they are written in: the world config, or for venue `filename`s the
+venue config file. There are no longer default `data_dir`s (`data/geography`,
+`data/population`, `data/venues`), and households `data_dir` is optional.
+
+```yaml
+# configs/1911/config.yaml
+geography:
+  data_dir: "../../1911_data/geography"    # was "1911_data/geography"
+```
+
+`geography.filter.file` is a data file: it is no longer looked for in the working
+folder first.
+
+```text
+before:  geography.filter.file: not found; tried codes.txt, data/codes.txt
+after:   geography.filter.file: not found: /home/me/MAY/data/geography/codes.txt
+```
+
+### 13.4 Step configs and step data files
+
+A timeline step's `config:` is relative to the world config; the residence
+allocation strategy is no longer looked for under `households.data_dir`. Step data
+files (route `legs_table`, probability `file_path`, participation `data_file`,
+allocation strategy `mixture.file`) are relative to the step config they are written in. They are no longer looked for in
+the working folder, nor three folders above the step config.
+
+```yaml
+# configs/1911/config.yaml
+timeline:
+  steps:
+    - type: distributor
+      config: "school_distributor_1911.yaml"   # was "configs/1911/school_distributor_1911.yaml"
+```
+
+```text
+before:  legs_table: not found: data/legs.csv
+after:   legs_table: not found: /home/me/MAY/configs/2021/distributors/data/legs.csv
+```
+
+### 13.5 Attribute data files and household same-category sources
+
+An attribute config's `data_sources.<name>.files[].path` is relative to that
+attribute config; it is no longer looked for in the working folder. It must be one
+path naming a file: a folder or a list is a problem.
+
+A relationship rules file's `same_category_source.csv_path` (or each entry of
+`same_category_sources`) is relative to the rules file. Preflight now checks it: a
+missing file is a problem, where the build used to log a warning and skip the source.
+
+```text
+before:  same_category_source[sex] csv_path missing or not found: [...]; skipped   (build log)
+after:   households.rules_file (households/rules.yaml): same_category_source.csv_path: not found: /home/me/MAY/configs/2021/households/data/same_sex.csv
+```
+
+### 13.6 Romantic relationships paths
+
+The world config's `romantic_relationships.config` is relative to the world config.
+In that file, `data_sources.demographic_distribution.path` and
+`data_sources.geo_distribution.path` are relative to the romantic file. Preflight now
+checks them: a missing file is reported by `--preflight-only`, before the build. The
+demographic path must be one path; a list is a problem.

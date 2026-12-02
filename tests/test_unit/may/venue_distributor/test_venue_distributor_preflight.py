@@ -7,10 +7,9 @@ import glob
 import pytest
 import yaml
 
-from may.utils import path_resolver as pr
 from may.venue_distributor import DistributorConfigError
 from may.venue_distributor.venue_distributor import VenueDistributor
-from tests.test_unit.may.venue_distributor.distributor_checks import KNOWN_GEOGRAPHY, UNKNOWN_GEOGRAPHY, parse_report, from_config, keys, write
+from tests.test_unit.may.venue_distributor.distributor_checks import KNOWN_GEOGRAPHY, UNKNOWN_GEOGRAPHY, parse_report, from_config, keys, shipped_roots, write
 
 VALID = "venue_type: school\nactivity_map_key: primary_activity\n"
 
@@ -238,19 +237,9 @@ def _single_venue_configs():
     return [path for path in paths if "distributor_type" not in yaml.safe_load(open(path))]
 
 
-@pytest.fixture
-def scenario_roots():
-    """Path tokens resolved as `create_world` does, from each scenario's `data_root`."""
-    previous = pr._resolver
-    yield lambda data_root: pr.init(config_root="configs", data_root=data_root, output_root="output")
-    pr._resolver = previous
-
-
 @pytest.mark.parametrize("path", _single_venue_configs())
-def test_shipped_single_venue_configs_pass(path, scenario_roots):
-    scenario_roots("data" if path.startswith("configs/2021") else None)
-
-    assert parse_report(VenueDistributor, path).problems == []
+def test_shipped_single_venue_configs_pass(path):
+    assert parse_report(VenueDistributor, path, roots=shipped_roots(path)).problems == []
 
 
 def test_several_problems_in_one_file_are_all_reported(tmp_path):

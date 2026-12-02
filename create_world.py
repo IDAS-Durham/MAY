@@ -16,6 +16,7 @@ from may.preflight.config_stage import PreflightError
 from may.utils import path_resolver as pr
 from may.utils import build_profile as bp
 from may.timeline import Timeline, TimelineError, run_timeline, step_label
+from may.relationships import RomanticDistributor
 #from debug_scripts.check_multiple_jobs import analyze_multiple_jobs
 
 logger = logging.getLogger("create_world")
@@ -98,19 +99,10 @@ def main(args=None):
     with open(args.config, "r", encoding="utf-8-sig") as f:
         config = yaml.safe_load(f)
 
-    # Initialise path resolver from roots declared in config.yaml
-    from pathlib import Path as _Path
-    _config_yaml_dir = str(_Path(args.config).resolve().parent)
-    pr.init(
-        config_root=config.get("config_root", _config_yaml_dir),
-        data_root=config.get("data_root", None),
-        output_root=config.get("output_root", str(_Path.cwd() / "output")),
-    )
-
     # Config blocks are read only by preflight; the build uses what it parsed.
     # Exceptions: the raw reads listed in ADR-0009's Known gaps.
     try:
-        context = run_preflight(config)
+        context = run_preflight(config, args.config)
     except PreflightError:
         logger.error("Preflight failed; fix the config problems above and rerun.")
         sys.exit(1)
@@ -204,24 +196,16 @@ def main(args=None):
                     sys.exit(1)
 
     # ROMANTIC RELATIONSHIPS - Sexual orientation and partnerships
-    romantic_config = config.get("romantic_relationships", {})
-
-    if romantic_config.get("enabled", False):
+    romantic_settings = context[RomanticDistributor]
+    if romantic_settings.enabled:
         logger.info("")
         logger.info("=" * 60)
         logger.info("ROMANTIC RELATIONSHIPS")
         logger.info("=" * 60)
 
-        config_path = pr.require_config_path(
-            "`romantic_relationships.enabled: true`", romantic_config,
-            " naming this scenario's romantic-relationships YAML",
-        )
-
-        with bp.stage("romantic_relationships", "romantic", detail=config_path):
+        with bp.stage("romantic_relationships", "romantic", detail=romantic_settings.config_path):
             try:
-                from may.relationships.romantic_relationships import RomanticDistributor
-                distributor = RomanticDistributor(world, config_path)
-                distributor.distribute_all()
+                RomanticDistributor.build(romantic_settings, world=world).distribute_all()
 
             except Exception as e:
                 logger.error(f"Failed to distribute romantic relationships: {e}")

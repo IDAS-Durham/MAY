@@ -40,7 +40,7 @@ def from_config(block, geography):
 
 def block_for(venues_dir, config_text):
     (venues_dir / "venues.yaml").write_text(config_text)
-    return {"data_dir": str(venues_dir), "config_file": "venues.yaml"}
+    return {"data_dir": str(venues_dir), "config_file": str(venues_dir / "venues.yaml")}
 
 
 def test_problems_raise_venue_error_with_every_line(loaded_geography, venues_dir):

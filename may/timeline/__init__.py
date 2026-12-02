@@ -10,7 +10,6 @@ from may.preflight.config_stage import ConfigError, ConfigStage
 from may.residence.allocation_strategy import AllocationStrategy
 from may.residence.household_distributor import HouseholdError
 from may.utils import build_profile as bp
-from may.utils import path_resolver as pr
 from may.venue_child_creator import VenueChildCreator, VenueChildCreatorError
 from may.venue_distributor import DistributorConfigError, DistributorStep
 
@@ -65,7 +64,7 @@ TIMELINE_STEPS = {
 @dataclass(frozen=True)
 class ParsedStep:
     """One checked step: where it is written, its type, the stage class that parsed it,
-    its parsed result, and its config path as written (resolved) for labels and logs."""
+    its parsed result, and its config path as written, for labels and logs."""
     position_key: str
     step_type: str
     step_class: Any
@@ -130,10 +129,11 @@ def _parse_step(step_reader, context):
     if step_type is FAILED or written_path is FAILED:
         return ParsedStep(step_reader.key_path, step_type, None, None, "")
     step_class = TIMELINE_STEPS[step_type].step_class
-    config_path = pr.resolve(written_path)
-    parsed, report = step_class.preflight(config_path, context, key_path=f"{step_reader.key_path}.config")
+    parsed, report = step_class.preflight(
+        written_path, context, key_path=f"{step_reader.key_path}.config", folder=step_reader.folder
+    )
     step_reader.include(report)
-    return ParsedStep(step_reader.key_path, step_type, step_class, parsed, config_path)
+    return ParsedStep(step_reader.key_path, step_type, step_class, parsed, written_path)
 
 
 def _warn_households_without_residence(reader, context, steps):

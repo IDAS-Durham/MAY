@@ -210,6 +210,22 @@ class TestFromFile:
         parsed = SerialisationConfig.from_file(path)
         assert parsed.population_properties == ["age_band"]
 
+    @pytest.mark.parametrize("path", ["${config_root}/schema.yaml", "${output_root}/../schema.yaml"])
+    def test_root_in_path_from_code_is_problem(self, tmp_path, monkeypatch, path):
+        # The working dir holds the file a stand-in root would find.
+        (tmp_path / "schema.yaml").write_text("population: {properties: [age_band]}\n")
+        (tmp_path / "output").mkdir()
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(SerialisationError) as excinfo:
+            SerialisationConfig.from_file(path)
+        assert "${...}" in str(excinfo.value)
+
+    def test_relative_path_from_code_is_relative_to_working_dir(self, tmp_path, monkeypatch):
+        (tmp_path / "schema.yaml").write_text("population: {properties: [age_band]}\n")
+        monkeypatch.chdir(tmp_path)
+        parsed = SerialisationConfig.from_file("schema.yaml")
+        assert parsed.population_properties == ["age_band"]
+
     def test_raises_listing_every_problem(self, tmp_path):
         path = tmp_path / "schema.yaml"
         path.write_text("population: [ethnicity]\noutput: {compression_level: high}\n")
@@ -235,12 +251,6 @@ class TestFromFile:
         problems = excinfo.value.report.problems
         assert [finding.key for finding in problems] == ["schema"]
         assert expected in problems[0].message
-
-    def test_config_root_substituted(self, tmp_path):
-        (tmp_path / "schema.yaml").write_text("population: {properties: [age_band]}\n")
-        path_resolver.init(config_root=str(tmp_path), data_root=None, output_root=str(tmp_path))
-        parsed = SerialisationConfig.from_file("${config_root}/schema.yaml")
-        assert parsed.population_properties == ["age_band"]
 
     def test_logs_warnings_at_info(self, tmp_path, caplog):
         path = tmp_path / "schema.yaml"

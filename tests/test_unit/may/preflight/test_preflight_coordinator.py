@@ -10,6 +10,7 @@ from may.preflight.preflight_coordinator import BLOCK_STAGES, check_world_config
 from may.serialization.world_serializer import WorldSerializer
 from may.timeline import Timeline
 from may.preflight.config_stage import ConfigError, PreflightError
+from may.relationships.romantic_relationships.romantic_distributor import RomanticDistributor
 from may.utils import path_resolver
 
 
@@ -60,8 +61,7 @@ def test_absent_venues_block_checks_the_defaults(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _, report = check_world_config({"geography": VALID_GEOGRAPHY, "population": VALID_POPULATION, "serialization": {"enabled": False}, "timeline": VALID_TIMELINE})
     assert keys(report.problems) == ["venues.config_file"]
-    assert "venues_config.yaml" in report.problems[0].message
-    assert "data/venues" in report.problems[0].message
+    assert report.problems[0].message == f"not found: {tmp_path / 'venues_config.yaml'}"
 
 
 def world_config(venues_dir, venues_yaml, serialization_path, serialization_yaml):
@@ -69,7 +69,7 @@ def world_config(venues_dir, venues_yaml, serialization_path, serialization_yaml
     (venues_dir / "companies.csv").write_text("geo_unit,industry_code\nA,C\n")
     serialization_path.write_text(serialization_yaml)
     return {
-        "venues": {"data_dir": str(venues_dir), "config_file": "venues.yaml"},
+        "venues": {"data_dir": str(venues_dir), "config_file": str(venues_dir / "venues.yaml")},
         "serialization": {"enabled": True, "config_file": str(serialization_path)},
         "geography": VALID_GEOGRAPHY,
         "population": VALID_POPULATION,
@@ -188,7 +188,7 @@ def test_missing_schema_file_is_problem(venues_dir, tmp_path):
     config["serialization"]["config_file"] = str(missing_path)
     _, report = check_world_config(config)
     assert [(finding.key, finding.message) for finding in report.problems] == [
-        ("serialization.config_file", f"not found; tried {missing_path}")
+        ("serialization.config_file", f"not found: {missing_path}")
     ]
 
 
@@ -237,7 +237,7 @@ def test_unknown_schema_section_is_warning(venues_dir, tmp_path):
     assert keys(report.warnings) == [f"serialization.config_file ({serialization_path}): extras"]
 
 
-def test_run_preflight_raises_on_problems_after_logging(venues_dir, caplog):
+def test_run_preflight_raises_on_problems_after_logging(venues_dir, tmp_path, caplog):
     config = {
         "venues": {"data_dir": str(venues_dir), "config_file": "missing.yaml"},
         "serialization": {"enabled": False},
@@ -247,7 +247,7 @@ def test_run_preflight_raises_on_problems_after_logging(venues_dir, caplog):
     }
     with caplog.at_level(logging.INFO):
         with pytest.raises(PreflightError) as raised:
-            run_preflight(config)
+            run_preflight(config, tmp_path / "config.yaml")
     assert isinstance(raised.value, ConfigError)
     assert keys(raised.value.report.problems) == ["venues.config_file"]
     assert [record.levelno for record in caplog.records] == [logging.WARNING]
@@ -259,7 +259,7 @@ def test_run_preflight_logs_warnings_once_at_warning_and_returns_the_context(ven
         venues_dir, COMPANY_VENUES, tmp_path / "serialization.yaml", WORK_SECTOR_SCHEMA
     )
     with caplog.at_level(logging.INFO):
-        context = run_preflight(config)
+        context = run_preflight(config, tmp_path / "config.yaml")
     _, report = check_world_config(config)
     assert len(report.warnings) == 1
     assert [record.levelno for record in caplog.records] == [logging.WARNING]
@@ -267,9 +267,9 @@ def test_run_preflight_logs_warnings_once_at_warning_and_returns_the_context(ven
     assert list(context.stages()) == list(BLOCK_STAGES)
 
 
-def test_run_preflight_logs_a_clean_report_once_at_info(caplog):
+def test_run_preflight_logs_a_clean_report_once_at_info(tmp_path, caplog):
     with caplog.at_level(logging.INFO):
-        context = run_preflight(clean_config())
+        context = run_preflight(clean_config(), tmp_path / "config.yaml")
     assert [record.levelno for record in caplog.records] == [logging.INFO]
     assert context[Timeline] is not None
 
@@ -288,8 +288,10 @@ def clean_config():
     }
 
 
-def test_the_block_stages_are_geography_population_venues_serialisation_timeline():
-    assert BLOCK_STAGES == (Geography, PopulationManager, VenueManager, WorldSerializer, Timeline)
+def test_the_block_stages_are_geography_population_venues_serialisation_timeline_romantic():
+    assert BLOCK_STAGES == (
+        Geography, PopulationManager, VenueManager, WorldSerializer, Timeline, RomanticDistributor
+    )
 
 
 def test_a_clean_config_gives_every_block_stage_result_in_build_order():
@@ -332,7 +334,7 @@ RESIDENCE_TIMELINE = {
 def households_config(venues_dir, households_block, timeline=RESIDENCE_TIMELINE):
     (venues_dir / "venues.yaml").write_text("venue_types: {}\n")
     return {
-        "venues": {"data_dir": str(venues_dir), "config_file": "venues.yaml"},
+        "venues": {"data_dir": str(venues_dir), "config_file": str(venues_dir / "venues.yaml")},
         "serialization": {"enabled": False},
         "households": households_block,
         "geography": VALID_GEOGRAPHY,
@@ -344,9 +346,7 @@ def households_config(venues_dir, households_block, timeline=RESIDENCE_TIMELINE)
 def test_household_problems_are_prefixed_with_households(venues_dir):
     config = households_config(venues_dir, {"config_file": "c.yaml", "data_file": "h.csv"})
     _, report = check_world_config(config)
-    assert ("households.data_dir", "not set; give the households data directory") in [
-        (finding.key, finding.message) for finding in report.problems
-    ]
+    assert {"households.config_file", "households.data_file"} <= set(keys(report.problems))
 
 
 @pytest.mark.parametrize(
@@ -434,7 +434,7 @@ def child_creator_config(venues_dir, tmp_path, venues_yaml, parent_venue_type):
     creator_path = tmp_path / "classrooms.yaml"
     creator_path.write_text(f"parent_venue_type: {parent_venue_type}\nchild_venue_type: classroom\n")
     return {
-        "venues": {"data_dir": str(venues_dir), "config_file": "venues.yaml"},
+        "venues": {"data_dir": str(venues_dir), "config_file": str(venues_dir / "venues.yaml")},
         "serialization": {"enabled": False},
         "geography": VALID_GEOGRAPHY,
         "population": VALID_POPULATION,
@@ -512,33 +512,39 @@ def residence_config(venues_dir, tmp_path, **households_overrides):
         "config_file": "households.yaml", "rules_file": "rules.yaml",
         **households_overrides,
     }
-    timeline = {"enabled": True, "steps": [{"type": "residence_allocation", "config": "step_strategy.yaml"}]}
+    strategy = str(households_dir / "step_strategy.yaml")
+    timeline = {"enabled": True, "steps": [{"type": "residence_allocation", "config": strategy}]}
     return households_config(venues_dir, block, timeline=timeline), households_dir
 
 
-def test_residence_step_found_under_households_data_dir_passes(venues_dir, tmp_path):
-    config, _ = residence_config(venues_dir, tmp_path)
-    _, report = check_world_config(config)
+def check_residence_config(config, households_dir):
+    """Preflight `config` as a world config in `households_dir`, where its household files are."""
+    return check_world_config(config, households_dir / "config.yaml")
+
+
+def test_residence_config_passes(venues_dir, tmp_path):
+    config, households_dir = residence_config(venues_dir, tmp_path)
+    _, report = check_residence_config(config, households_dir)
     assert report.problems == [] and report.warnings == []
 
 
 def test_households_strategy_file_is_ignored(venues_dir, tmp_path):
-    config, _ = residence_config(venues_dir, tmp_path, strategy_file="gone.yaml")
-    _, report = check_world_config(config)
+    config, households_dir = residence_config(venues_dir, tmp_path, strategy_file="gone.yaml")
+    _, report = check_residence_config(config, households_dir)
     assert report.problems == [] and report.warnings == []
 
 
 def test_missing_residence_step_file_is_problem(venues_dir, tmp_path):
     config, households_dir = residence_config(venues_dir, tmp_path)
     (households_dir / "step_strategy.yaml").unlink()
-    _, report = check_world_config(config)
+    _, report = check_residence_config(config, households_dir)
     assert keys(report.problems) == ["timeline.steps[1].config"]
 
 
 def test_residence_problem_in_households_skips_the_strategy(venues_dir, tmp_path):
     config, households_dir = residence_config(venues_dir, tmp_path, config_file="missing.yaml")
     (households_dir / "step_strategy.yaml").unlink()
-    _, report = check_world_config(config)
+    _, report = check_residence_config(config, households_dir)
     assert keys(report.problems) == ["households.config_file"]
 
 
@@ -552,7 +558,7 @@ def geography_config(tmp_path, geography_block, distributor_yaml="venue_type: sc
     return {
         "geography": geography_block,
         "population": VALID_POPULATION,
-        "venues": {"data_dir": str(venues_dir), "config_file": "venues.yaml"},
+        "venues": {"data_dir": str(venues_dir), "config_file": str(venues_dir / "venues.yaml")},
         "serialization": {"enabled": False},
         "timeline": {"enabled": True, "steps": [{"type": "distributor", "config": str(distributor_path)}]},
     }, distributor_path
@@ -647,10 +653,8 @@ def test_population_not_mapping_is_problem(tmp_path):
 
 @pytest.mark.parametrize("absent", [True, False], ids=["absent", "empty"])
 def test_absent_population_is_defaults_warning(tmp_path, monkeypatch, absent):
-    default_population_dir = tmp_path / "data" / "population"
-    default_population_dir.mkdir(parents=True)
     for name in ("demographics_male.csv", "demographics_female.csv"):
-        (default_population_dir / name).write_text("")
+        (tmp_path / name).write_text("")
     monkeypatch.chdir(tmp_path)
     config, _ = geography_config(tmp_path, VALID_GEOGRAPHY)
     config["population"] = {}
@@ -776,7 +780,7 @@ def test_attribute_step_geo_level_is_checked_against_the_parsed_geography(venues
     (venues_dir / "venues.yaml").write_text(SCHOOL_VENUES)
     (venues_dir / "schools.csv").write_text("geo_unit\nA\n")
     config = {
-        "venues": {"data_dir": str(venues_dir), "config_file": "venues.yaml"},
+        "venues": {"data_dir": str(venues_dir), "config_file": str(venues_dir / "venues.yaml")},
         "serialization": {"enabled": False},
         "geography": VALID_GEOGRAPHY,
         "population": VALID_POPULATION,

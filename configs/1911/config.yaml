@@ -1,5 +1,5 @@
 geography:
-  data_dir: "1911_data/geography"
+  data_dir: "../../1911_data/geography"
   levels: [SGU, MGU]
   hierarchy_file: hierarchy.csv
   coord_files:
@@ -9,12 +9,12 @@ geography:
     codes: ["DURHAM"]
 
 venues:
-  data_dir: "1911_data/venues"
-  config_file: "configs/1911/venues_config.yaml"
+  data_dir: "../../1911_data/venues"
+  config_file: "venues_config.yaml"
 
 population:
   type: "explicit_batch"
-  data_dir: "1911_data/population"
+  data_dir: "../../1911_data/population"
   level: MGU   # one <unit>_pop.csv per unit of this geography level
   column_mapping:
     age: Age
@@ -25,39 +25,39 @@ timeline:
   enabled: true
   steps:
     - type: distributor #Household distribution
-      config: "configs/1911/residence_distribution_config.yaml"
+      config: "residence_distribution_config.yaml"
     - type: distributor
-      config: "configs/1911/school_distributor_1911.yaml"
+      config: "school_distributor_1911.yaml"
     - type: child_creator
-      config: "configs/1911/school_classrooms.yaml"
+      config: "school_classrooms.yaml"
     - type: distributor
-      config: "configs/1911/workplace_classroom_distributor.yaml"
+      config: "workplace_classroom_distributor.yaml"
     - type: distributor
-      config: "configs/1911/workplace_church_distributor.yaml"
+      config: "workplace_church_distributor.yaml"
     - type: distributor
-      config: "configs/1911/workplace_medical_distributor.yaml"
+      config: "workplace_medical_distributor.yaml"
     - type: distributor
-      config: "configs/1911/workplace_pub_distributor.yaml"
+      config: "workplace_pub_distributor.yaml"
     - type: distributor
-      config: "configs/1911/workplace_sales_distributor.yaml"
+      config: "workplace_sales_distributor.yaml"
     - type: distributor
-      config: "configs/1911/workplace_service_distributor.yaml"
+      config: "workplace_service_distributor.yaml"
     - type: distributor
-      config: "configs/1911/workplace_production_distributor.yaml"
+      config: "workplace_production_distributor.yaml"
     - type: distributor
-      config: "configs/1911/workplace_education_distributor.yaml"
+      config: "workplace_education_distributor.yaml"
     - type: distributor
-      config: "configs/1911/workplace_mine_distributor.yaml"
+      config: "workplace_mine_distributor.yaml"
     - type: distributor
-      config: "configs/1911/medical_distributor.yaml"
+      config: "medical_distributor.yaml"
     - type: distributor
-      config: "configs/1911/multi_venue_distributor.yaml"
+      config: "multi_venue_distributor.yaml"
 
 households:
   enabled: false
 
 serialization:
   enabled: true
-  config_file: "configs/1911/serialization_config.yaml"
+  config_file: "serialization_config.yaml"
   output_dir: "output/1911"
   filename: "1911_durham_world.h5"

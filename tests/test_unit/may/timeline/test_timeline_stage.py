@@ -41,7 +41,7 @@ def preflight(timeline_block, context=None):
 class FlaggingStep:
     """Step class whose preflight reports one problem under an inner key of its file."""
     @staticmethod
-    def preflight(config_path, context, key_path=None):
+    def preflight(config_path, context, key_path=None, folder=None):
         report = PreflightReport()
         report.problem(f"{key_path} ({Path(config_path).name}): distribution_strategy", "unknown")
         return None, report
@@ -49,7 +49,7 @@ class FlaggingStep:
 
 def recording_registry(seen):
     """Every step type parses to `("parsed", <file name>)` and records the context it saw."""
-    def preflight_step(config_path, context, key_path=None):
+    def preflight_step(config_path, context, key_path=None, folder=None):
         seen.append(context)
         return ("parsed", Path(config_path).name), PreflightReport()
 

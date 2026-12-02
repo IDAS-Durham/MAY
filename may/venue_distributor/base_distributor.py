@@ -7,7 +7,6 @@ from scipy.spatial import cKDTree
 import logging
 from may.preflight.config_reader import FAILED
 from may.preflight.config_stage import ConfigError
-from may.utils import path_resolver as pr
 from may.utils.attribute_access import _compile_attribute, get_attribute
 
 from ._filtering import is_missing_value, numeric_filter_value
@@ -28,20 +27,6 @@ def check_venue_type(reader, key, default=None):
     if default is None:
         return reader.name(key, give="a venue type name")
     return reader.name(key, default=default, give="a venue type name")
-
-
-def resolve_data_path(file_path, config_path):
-    """
-    Resolve portable path tokens (${data_root} etc.), then try the path
-    as-given (CWD-relative) before resolving against the project root, taken
-    as three levels above `config_path` (configs/<year>/distributors/xxx.yaml).
-    """
-    full_path = Path(pr.resolve(file_path))
-    if not full_path.is_absolute() and not full_path.exists() and config_path:
-        candidate = Path(config_path).parent.parent.parent / full_path
-        if candidate.exists():
-            full_path = candidate
-    return str(full_path)
 
 
 class DistributorConfigError(ConfigError, ValueError):

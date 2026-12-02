@@ -34,19 +34,32 @@ from __future__ import annotations
 
 import csv
 import logging
-import os
 import time
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from may.utils import path_resolver as pr
-from may.utils.yaml_loader import load_yaml
 from may.utils.attribute_access import get_attribute
-from may.utils.path_resolver import as_path_list
 from may.utils.stacked_input import load_stacked_csv
 from may.utils.age_bands import OPEN_BAND_MAX, parse_age_band
+from may.preflight.config_reader import FAILED, ConfigReader
+from may.preflight.config_stage import ConfigError, ConfigStage
 
 logger = logging.getLogger("romantic_relationships")
+
+def _check_data_source_path(sources: ConfigReader, name: str, one_file: bool) -> None:
+    """`data_sources.<name>.path` relative to the romantic file, written back found: one
+    path when `one_file`, else a list."""
+    source = sources.section(name)
+    if source.failed:
+        return
+    if one_file and isinstance(source.value("path"), list):
+        source.problem("must be a path; got a list", at="path")
+        return
+    paths = source.data_file("path", source.folder, give="a data file path")
+    if paths is not FAILED:
+        source.value()["path"] = paths[0] if one_file else paths
+
 
 # Encoding constants
 SEX_FEMALE = 0
@@ -54,12 +67,58 @@ SEX_MALE = 1
 N_SEXES = 2
 
 
-class RomanticDistributor:
+class RomanticConfigError(ConfigError):
+    """The `romantic_relationships` block cannot be used; `.report` holds the findings."""
+
+
+@dataclass(frozen=True)
+class RomanticSettings:
+    """A checked `romantic_relationships` block. Only paths are checked: ``config`` is the
+    loaded file with its data-source paths absolute; ``None`` when disabled."""
+
+    enabled: bool
+    config_path: Optional[str]
+    config: Optional[Dict[str, Any]]
+
+
+class RomanticDistributor(ConfigStage):
     """Vectorized romantic-relationship / orientation distributor."""
 
-    def __init__(self, world, config: str | dict):
+    display_name = "Romantic relationships"
+    config_error = RomanticConfigError
+    config_key = "romantic_relationships"
+
+    @classmethod
+    def parse(cls, reader: ConfigReader, context) -> Optional[RomanticSettings]:
+        """`enabled`, the `config` file, and its data-source paths relative to that file,
+        written back found. Nothing else in the file is checked yet."""
+        enabled = reader.true_or_false("enabled", default=False)
+        if enabled is FAILED:
+            return None
+        if not enabled:
+            return RomanticSettings(enabled=False, config_path=None, config=None)
+        file_reader = reader.config_file("config", give="a path to the romantic-relationships YAML")
+        if file_reader.failed:
+            return None
+        sources = file_reader.section("data_sources", default=None)
+        if sources is not None and not sources.failed:
+            _check_data_source_path(sources, "demographic_distribution", one_file=True)
+            _check_data_source_path(sources, "geo_distribution", one_file=False)
+        return RomanticSettings(
+            enabled=True, config_path=file_reader.found_path, config=file_reader.value()
+        )
+
+    @classmethod
+    def build(cls, parsed: RomanticSettings, world=None) -> Optional["RomanticDistributor"]:
+        """The distributor over `world`, or ``None`` when disabled."""
+        if not parsed.enabled:
+            return None
+        return cls(world, parsed.config)
+
+    def __init__(self, world, config: dict):
+        """`config` is the parsed romantic file (`RomanticSettings.config`)."""
         self.world = world
-        self.config = self._load_config(config)
+        self.config = config
         self.name = self.config["name"]
 
         orient_config = self.config.get("sexual_orientations", {})
@@ -110,40 +169,17 @@ class RomanticDistributor:
             f"(data_sources={'on' if self._use_data_sources else 'off (YAML path)'})"
         )
 
-    @staticmethod
-    def _load_config(config) -> dict:
-        if isinstance(config, str):
-            return load_yaml(config)
-        return config
-
     def _load_data_sources(self, ds: Dict):
         demo_src = ds.get("demographic_distribution", {})
         geo_src = ds.get("geo_distribution", {})
-        prev_path = pr.resolve(demo_src.get("path", "")) or None
-        if not prev_path or not os.path.exists(prev_path):
+        # Paths found and checked by preflight (`parse`); the build looks nothing up.
+        prev_path = demo_src.get("path")
+        area_paths = list(geo_src.get("path") or [])
+        if not prev_path or not area_paths:
             raise ValueError(
-                f"{self.name}: data_sources declared but demographic_distribution.path "
-                f"missing or not found: {prev_path}. Omit data_sources to "
-                f"use the YAML probabilities path instead."
-            )
-
-        # geo_distribution.path may name one file or several (one per nation);
-        # the files are stacked into a single geo_unit -> shares table.
-        area_spec = geo_src.get("path")
-        area_paths = (
-            [
-                pr.resolve(p)
-                for p in as_path_list(area_spec, f"{self.name}: geo_distribution.path")
-            ]
-            if area_spec
-            else []
-        )
-        absent = [p for p in area_paths if not os.path.exists(p)]
-        if not area_paths or absent:
-            raise ValueError(
-                f"{self.name}: data_sources declared but geo_distribution.path missing "
-                f"or not found: {absent or area_spec}. Omit data_sources to use the "
-                f"YAML probabilities path instead."
+                f"{self.name}: data_sources declared but demographic_distribution.path or "
+                f"geo_distribution.path is missing. Omit data_sources to use the YAML "
+                f"probabilities path instead."
             )
 
         geo_level = geo_src.get("geo_level")

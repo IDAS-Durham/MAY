@@ -18,7 +18,6 @@ from typing import Optional
 from may.geography.venue_manager import VenueManager
 from may.preflight.config_reader import FAILED, ConfigReader
 from may.preflight.config_stage import ConfigError, ConfigStage
-from may.utils import path_resolver as pr
 from .serialization_config import SerialisationConfig, SerialisationError, parse_schema
 from .venue_property_gaps import venue_property_gaps
 from .property_types import (
@@ -66,19 +65,11 @@ def _encode_json(value):
         )
 
 
-def _disabled_output_path(block: dict, key: str, default: str) -> str:
-    """Resolved `block[key]`; `default` if unset or not a path. Disabled serialisation checks
-    nothing, but the build still writes its profile under `output_dir`."""
+def _disabled_text(block: dict, key: str, default: str) -> str:
+    """`block[key]`; `default` if unset or not text. Disabled serialisation checks nothing,
+    but the build still writes its profile under `output_dir`."""
     value = block.get(key)
-    if not isinstance(value, str) or not value:
-        return pr.resolve(default)
-    return pr.resolve(value)
-
-
-def _output_path(reader: ConfigReader, key: str, default: str):
-    """Resolved path at `key`, `default` if absent; `FAILED` on a problem."""
-    value = reader.name(key, default=default, give="a path")
-    return FAILED if value is FAILED else pr.resolve(value)
+    return value if isinstance(value, str) and value else default
 
 
 def _warn_venue_property_gaps(file_reader: ConfigReader, schema: SerialisationConfig, venue_config) -> None:
@@ -143,14 +134,15 @@ class WorldSerializer(ConfigStage):
                 enabled=False,
                 schema_path=None,
                 schema=None,
-                output_dir=_disabled_output_path(block, "output_dir", DEFAULT_OUTPUT_DIR),
-                filename=_disabled_output_path(block, "filename", DEFAULT_FILENAME),
+                output_dir=reader.unchecked_path("output_dir", DEFAULT_OUTPUT_DIR),
+                filename=_disabled_text(block, "filename", DEFAULT_FILENAME),
             )
 
-        output_dir = _output_path(reader, "output_dir", DEFAULT_OUTPUT_DIR)
-        filename = _output_path(reader, "filename", DEFAULT_FILENAME)
+        # `output_dir` is relative to the world config; `filename` is a name within it.
+        output_dir = reader.path("output_dir", default=DEFAULT_OUTPUT_DIR, give="a path")
+        filename = reader.name("filename", default=DEFAULT_FILENAME, give="a path")
         file_reader = reader.config_file(
-            "config_file", data_dir=None, give="a schema file, or set enabled: false"
+            "config_file", give="a schema file, or set enabled: false"
         )
         schema = parse_schema(file_reader)
         if (

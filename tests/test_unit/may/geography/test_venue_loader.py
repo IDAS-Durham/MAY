@@ -173,7 +173,7 @@ def test_missing_csv_fails_loud(loaded_geography, tmp_path):
 
     with pytest.raises(VenueError, match="field.csv"):
         VenueManager.from_config(
-            {"data_dir": str(venues_dir), "config_file": "test_venues_config.yaml"},
+            {"data_dir": str(venues_dir), "config_file": str(venues_dir / "test_venues_config.yaml")},
             geography_context(levels=loaded_geography.levels),
             geography=loaded_geography,
         )
@@ -248,7 +248,7 @@ def test_venue_type_metadata_propagates_to_venues(loaded_geography, tmp_path):
     )
 
     vm = VenueManager.from_config(
-        {"data_dir": str(venues_dir), "config_file": "test_venues_config.yaml"},
+        {"data_dir": str(venues_dir), "config_file": str(venues_dir / "test_venues_config.yaml")},
         geography_context(levels=loaded_geography.levels),
         geography=loaded_geography,
     )
@@ -285,7 +285,7 @@ def test_total_venues_log_reflects_true_count_with_collisions(loaded_geography, 
 
     with caplog.at_level(logging.INFO, logger='venuemanager'):
         vm = VenueManager.from_config(
-            {"data_dir": str(venues_dir), "config_file": "test_venues_config.yaml"},
+            {"data_dir": str(venues_dir), "config_file": str(venues_dir / "test_venues_config.yaml")},
             geography_context(levels=loaded_geography.levels),
             geography=loaded_geography,
         )
@@ -313,7 +313,7 @@ def test_total_venues_log_no_parenthetical_when_no_collisions(loaded_geography, 
 
     with caplog.at_level(logging.INFO, logger='venuemanager'):
         vm = VenueManager.from_config(
-            {"data_dir": str(venues_dir), "config_file": "test_venues_config.yaml"},
+            {"data_dir": str(venues_dir), "config_file": str(venues_dir / "test_venues_config.yaml")},
             geography_context(levels=loaded_geography.levels),
             geography=loaded_geography,
         )

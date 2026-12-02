@@ -1,7 +1,8 @@
 import pytest
 
-from may.geography.geography import DEFAULT_DATA_DIR, Geography
+from may.geography.geography import Geography
 from may.preflight.context import ConfigContext
+from may.preflight.roots import Roots
 from may.utils import path_resolver
 
 
@@ -49,8 +50,8 @@ def without(block, *keys):
     return block
 
 
-def parse(block):
-    return Geography.preflight(block, ConfigContext())
+def parse(block, roots=None):
+    return Geography.preflight(block, ConfigContext(roots=roots))
 
 
 def warning_lines(report):
@@ -68,7 +69,7 @@ def assert_single_problem(block, key):
 def test_clean_block_is_clean_and_parsed(working_dir):
     geography_config, report = parse(clean_block())
     assert not report.problems and not report.warnings
-    assert geography_config.data_dir == "data"
+    assert geography_config.data_dir == str(working_dir / "data")
     assert geography_config.levels == ["SGU", "MGU", "LGU", "XLGU"]
     assert geography_config.hierarchy_file == [data_path(working_dir, "EW_hierarchy.csv")]
     assert geography_config.coord_files == {
@@ -102,13 +103,15 @@ def test_paths_are_template_resolved(working_dir, tmp_path):
     (data_root / "geography").mkdir(parents=True)
     for name in ["a.csv", "sgu.csv", "geography/b.csv"]:
         (data_root / name).write_text("")
+    # Transitional: data files still replace roots through the path resolver (plan Phase 2).
     path_resolver.init("/configs", str(data_root), "/output")
     geography_config, report = parse(
         clean_block(
             data_dir="${data_root}/geography",
             hierarchy_file=["${data_root}/a.csv", "b.csv"],
             coord_files={"SGU": "${data_root}/sgu.csv"},
-        )
+        ),
+        roots=Roots.for_world_config(working_dir / "config.yaml", data_root=str(data_root)),
     )
     assert not report.problems
     assert geography_config.data_dir == f"{data_root}/geography"
@@ -122,14 +125,12 @@ def test_paths_are_template_resolved(working_dir, tmp_path):
 # data_dir
 
 
-def test_absent_data_dir_falls_back_to_default(working_dir):
-    default_dir = working_dir / DEFAULT_DATA_DIR
-    default_dir.mkdir(parents=True)
+def test_absent_data_dir_is_the_config_folder(working_dir):
     for name in DATA_FILES:
-        (default_dir / name).write_text("")
+        (working_dir / name).write_text("")
     geography_config, report = parse(without(clean_block(), "data_dir"))
     assert not report.problems
-    assert geography_config.data_dir == DEFAULT_DATA_DIR
+    assert geography_config.data_dir == str(working_dir)
 
 
 @pytest.mark.parametrize(
@@ -155,7 +156,7 @@ def test_whole_number_data_dir_is_read_as_text(working_dir):
         (working_dir / "7" / name).write_text("")
     geography_config, report = parse(clean_block(data_dir=7))
     assert not report.problems
-    assert geography_config.data_dir == "7"
+    assert geography_config.data_dir == str(working_dir / "7")
 
 
 # levels
@@ -384,8 +385,8 @@ def test_filter_codes_whole_numbers_read_as_text(working_dir):
     assert geography_config.filters == {"level": "LGU", "codes": ["1001", "E02"]}
 
 
-def test_filter_file_found_in_working_dir(working_dir):
-    (working_dir / "codes.txt").write_text("# comment\nDarlington\n\nCounty Durham\n")
+def test_filter_file_found_under_data_dir(working_dir):
+    (working_dir / "data" / "codes.txt").write_text("# comment\nDarlington\n\nCounty Durham\n")
     geography_config, report = parse(clean_block(filter={"level": "LGU", "file": "codes.txt"}))
     assert not report.problems and not report.warnings
     assert geography_config.filters == {
@@ -394,24 +395,17 @@ def test_filter_file_found_in_working_dir(working_dir):
     }
 
 
-def test_filter_file_found_under_data_dir(working_dir):
-    (working_dir / "data" / "codes.txt").write_text("Darlington\n")
-    geography_config, report = parse(clean_block(filter={"level": "LGU", "file": "codes.txt"}))
-    assert not report.problems
-    assert geography_config.filters == {"level": "LGU", "codes": ["Darlington"]}
-
-
-def test_filter_file_not_found_names_both_paths(working_dir):
+def test_filter_file_not_found_names_its_path(working_dir):
     message = assert_single_problem(
         clean_block(filter={"level": "LGU", "file": "missing.txt"}), "filter.file"
     )
-    assert message == "not found; tried missing.txt, data/missing.txt"
+    assert message == f"not found: {data_path(working_dir, 'missing.txt')}"
 
 
 def test_filter_file_unreadable_is_problem(working_dir):
-    (working_dir / "codes.txt").mkdir()
+    (working_dir / "data" / "codes.txt").write_bytes(b"\xff\xfe\xfa")
     message = assert_single_problem(clean_block(filter={"level": "LGU", "file": "codes.txt"}), "filter.file")
-    assert message.startswith("codes.txt could not be read")
+    assert message.startswith(f"{data_path(working_dir, 'codes.txt')} could not be read")
 
 
 def test_filter_file_not_a_path_is_problem(working_dir):
@@ -444,14 +438,14 @@ def test_filter_level_without_codes_warns_and_loads_all(working_dir):
 
 
 def test_filter_file_with_no_codes_warns_and_loads_all(working_dir):
-    (working_dir / "codes.txt").write_text("# only a comment\n")
+    (working_dir / "data" / "codes.txt").write_text("# only a comment\n")
     geography_config, report = parse(clean_block(filter={"level": "LGU", "file": "codes.txt"}))
     assert warning_lines(report) == [("geography.filter", "level set but no codes; loads all units")]
     assert geography_config.filters is None
 
 
 def test_filter_codes_and_file_warns_file_wins(working_dir):
-    (working_dir / "codes.txt").write_text("Darlington\n")
+    (working_dir / "data" / "codes.txt").write_text("Darlington\n")
     geography_config, report = parse(
         clean_block(filter={"level": "LGU", "codes": ["County Durham"], "file": "codes.txt"})
     )

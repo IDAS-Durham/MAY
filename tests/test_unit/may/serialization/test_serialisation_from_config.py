@@ -1,4 +1,5 @@
 import logging
+import os
 
 import pytest
 
@@ -58,7 +59,7 @@ def test_disabled_gives_settings_without_schema():
 def test_defaults_applied():
     settings = from_config({"config_file": SCHEMA_2021})
     assert settings.enabled is True
-    assert settings.schema_path == SCHEMA_2021
+    assert settings.schema_path == os.path.abspath(SCHEMA_2021)
     assert settings.schema.population_properties
-    assert settings.output_dir == "."
+    assert settings.output_dir == os.path.abspath(".")
     assert settings.filename == "world_state.h5"

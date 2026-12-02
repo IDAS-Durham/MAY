@@ -12,8 +12,8 @@
 
 # ROOTS (set these for your machine)
 # config_root: /absolute/path/to/configs/2021  # optional; defaults to this file's directory
-data_root: data                                  # set to absolute path for collaboration
-# output_root: /absolute/path/to/output         # optional; defaults to {CWD}/output
+data_root: ../../data                             # relative to this file; or an absolute path
+output_root: ../../output                         # optional; defaults to this file's output/ folder
 
 geography:
   # Path to geography data files

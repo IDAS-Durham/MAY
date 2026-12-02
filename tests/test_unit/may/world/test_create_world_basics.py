@@ -176,7 +176,8 @@ def test_main_exits_when_the_timeline_fails(tmp_path):
 
 
 def write_world_config(tmp_path, venues_yaml="venue_types: {}\n", timeline_yaml=VALID_TIMELINE_YAML):
-    """Config whose venue YAML lives only under venues.data_dir, with serialisation on."""
+    """Config whose venue YAML is in venues.data_dir, named relative to the world config, with
+    serialisation on."""
     venues_dir = tmp_path / "venues"
     venues_dir.mkdir()
     (venues_dir / "venues.yaml").write_text(venues_yaml, encoding="utf-8")
@@ -187,7 +188,7 @@ def write_world_config(tmp_path, venues_yaml="venue_types: {}\n", timeline_yaml=
     )
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
-        VALID_GEOGRAPHY_YAML + VALID_POPULATION_YAML + f"venues:\n  data_dir: {venues_dir}\n  config_file: venues.yaml\n"
+        VALID_GEOGRAPHY_YAML + VALID_POPULATION_YAML + f"venues:\n  data_dir: {venues_dir}\n  config_file: venues/venues.yaml\n"
         f"serialization:\n  enabled: true\n  config_file: {schema_path}\n"
         f"  output_dir: {tmp_path / 'output'}\n" + timeline_yaml,
         encoding="utf-8",
@@ -214,7 +215,7 @@ def run_main(config_path, *extra_args):
         create_world.bp._recorder = None
 
 
-def test_venue_config_only_under_data_dir_with_serialisation_loads_venues(tmp_path):
+def test_venue_config_relative_to_the_world_config_with_serialisation_loads_venues(tmp_path):
     """Regression: the schema-gap check must not reopen the venue YAML relative to the cwd."""
     config_path = write_world_config(tmp_path, COMPANY_VENUES)
     with patch.object(Geography, "build"), \
@@ -364,7 +365,7 @@ def write_micro_config(tmp_path):
         "  hierarchy_file: hierarchy.csv\n"
         f"population:\n  type: explicit\n  data_dir: {MICRO_WORLD / 'population'}\n"
         "  filename: people.csv\n  column_mapping: {geo_unit: location}\n"
-        f"venues:\n  data_dir: {MICRO_WORLD / 'venues'}\n  config_file: test_venues_config.yaml\n"
+        f"venues:\n  data_dir: {MICRO_WORLD / 'venues'}\n  config_file: {MICRO_WORLD / 'venues' / 'test_venues_config.yaml'}\n"
         f"serialization:\n  enabled: false\n  output_dir: {tmp_path / 'output'}\n"
         + VALID_TIMELINE_YAML,
         encoding="utf-8",
@@ -384,9 +385,8 @@ def test_a_full_build_reads_no_config_after_preflight(tmp_path):
     real_run_preflight = create_world.run_preflight
     stack = ExitStack()
 
-    def run_preflight_then_refuse_config_reads(config):
-        context = real_run_preflight(config)
-        stack.enter_context(patch.object(pr, "find_config_file", side_effect=refuse))
+    def run_preflight_then_refuse_config_reads(config, config_path):
+        context = real_run_preflight(config, config_path)
         stack.enter_context(patch("yaml.safe_load", side_effect=refuse))
         stack.enter_context(patch("yaml.load", side_effect=refuse))
         return context

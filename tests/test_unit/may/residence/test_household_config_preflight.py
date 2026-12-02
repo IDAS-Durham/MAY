@@ -71,13 +71,13 @@ def test_a_path_that_is_a_list_or_mapping_is_problem(write_block, key, value):
 def test_clean_block_is_parsed(write_block, working_dir):
     household_config, report = check_households(write_block())
     assert not report.problems and not report.warnings
-    assert household_config.data_dir == "data"
-    assert household_config.config_path == "households.yaml"
+    assert household_config.data_dir == str(working_dir / "data")
+    assert household_config.config_path == str(working_dir / "households.yaml")
     assert [category["symbol"] for category in household_config.config["categories"]] == [
         "K",
         "A",
     ]
-    assert household_config.rules_path == "rules.yaml"
+    assert household_config.rules_path == str(working_dir / "rules.yaml")
     assert household_config.data_file == [str(working_dir / "data" / "households.csv")]
     assert household_config.column_policy == "strict"
 
@@ -136,7 +136,6 @@ def test_data_file_list_is_carried_as_absolute_paths(write_block, working_dir):
 
 
 REQUIRED_NOUNS = {
-    "data_dir": "the households data directory",
     "config_file": "a path to the household config YAML",
     "data_file": "a path or a list of paths to household CSVs",
 }
@@ -158,66 +157,91 @@ def test_required_key_blank_is_problem(write_block, key):
     assert problem_lines(report) == [(f"households.{key}", f"left blank; give {REQUIRED_NOUNS[key]}")]
 
 
-@pytest.mark.parametrize("key", ["data_dir", "config_file"])
-def test_required_path_empty_is_problem(write_block, key):
-    household_config, report = check_households(write_block(**{key: ""}))
+def test_required_path_empty_is_problem(write_block):
+    household_config, report = check_households(write_block(config_file=""))
     assert household_config is None
-    assert problem_lines(report) == [(f"households.{key}", f"must not be empty; give {REQUIRED_NOUNS[key]}")]
+    assert problem_lines(report) == [
+        ("households.config_file", f"must not be empty; give {REQUIRED_NOUNS['config_file']}")
+    ]
+
+
+def test_without_data_dir_data_files_are_relative_to_the_world_config(write_block, working_dir):
+    (working_dir / "households.csv").write_text("geo_unit\n")
+    block = write_block(data_file="households.csv")
+    del block["data_dir"]
+    household_config, report = check_households(block)
+    assert not report.problems
+    assert household_config.data_file == [str(working_dir / "households.csv")]
+
+
+@pytest.mark.parametrize(
+    "written, message",
+    [
+        (None, "left blank; give a value, or remove the key to use the default"),
+        ("", "must not be empty; give the households data directory, or remove the key to use the default"),
+    ],
+    ids=["blank", "empty"],
+)
+def test_blank_or_empty_data_dir_is_problem(write_block, written, message):
+    household_config, report = check_households(write_block(data_dir=written))
+    assert household_config is None
+    assert problem_lines(report) == [("households.data_dir", message)]
 
 
 def test_every_required_key_unset_is_one_problem_each(working_dir):
     household_config, report = check_households({})
     assert household_config is None
     assert [key for key, _ in problem_lines(report)] == [
-        "households.data_dir",
         "households.config_file",
         "households.data_file",
     ]
 
 
-def test_config_file_found_under_data_dir(write_block, working_dir):
+def test_config_file_only_under_data_dir_is_not_found(write_block, working_dir):
     block = write_block()
     (working_dir / "households.yaml").rename(working_dir / "data" / "households.yaml")
     household_config, report = check_households(block)
-    assert not report.problems
-    assert household_config.config_path == "data/households.yaml"
+    assert household_config is None
+    assert problem_lines(report) == [
+        ("households.config_file", f"not found: {working_dir / 'households.yaml'}")
+    ]
 
 
-def test_config_file_not_found_is_problem(write_block):
+def test_config_file_not_found_is_problem(write_block, working_dir):
     household_config, report = check_households(
         write_block(config_file="missing.yaml")
     )
     assert household_config is None
     assert problem_lines(report) == [
-        ("households.config_file", "not found; tried missing.yaml, data/missing.yaml")
+        ("households.config_file", f"not found: {working_dir / 'missing.yaml'}")
     ]
 
 
-def test_config_file_invalid_yaml_is_problem(write_block):
+def test_config_file_invalid_yaml_is_problem(write_block, working_dir):
     household_config, report = check_households(
         write_block(config_text="categories:\n  - [unclosed\n")
     )
     assert household_config is None
     assert problem_lines(report) == [
-        ("households.config_file", "households.yaml is not valid YAML at line 3, column 1")
+        ("households.config_file", f"{working_dir / 'households.yaml'} is not valid YAML at line 3, column 1")
     ]
 
 
-def test_config_file_empty_is_problem(write_block):
+def test_config_file_empty_is_problem(write_block, working_dir):
     household_config, report = check_households(
         write_block(config_text="# nothing\n")
     )
     assert household_config is None
-    assert problem_lines(report) == [("households.config_file", "households.yaml is empty")]
+    assert problem_lines(report) == [("households.config_file", f"{working_dir / 'households.yaml'} is empty")]
 
 
-def test_config_file_not_mapping_is_problem(write_block):
+def test_config_file_not_mapping_is_problem(write_block, working_dir):
     household_config, report = check_households(
         write_block(config_text="- Kids\n")
     )
     assert household_config is None
     assert problem_lines(report) == [
-        ("households.config_file", "households.yaml must hold a mapping; got a list")
+        ("households.config_file", f"{working_dir / 'households.yaml'} must hold a mapping; got a list")
     ]
 
 
@@ -445,52 +469,52 @@ def test_rules_file_unset_is_warning(write_block):
     ]
 
 
-def test_rules_file_found_under_data_dir(write_block, working_dir):
+def test_rules_file_only_under_data_dir_is_not_found(write_block, working_dir):
     block = write_block()
     (working_dir / "rules.yaml").rename(working_dir / "data" / "rules.yaml")
     household_config, report = check_households(block)
-    assert not report.problems
-    assert household_config.rules_path == "data/rules.yaml"
+    assert household_config is None
+    assert problem_lines(report) == [("households.rules_file", f"not found: {working_dir / 'rules.yaml'}")]
 
 
-def test_rules_file_not_found_is_problem(write_block):
+def test_rules_file_not_found_is_problem(write_block, working_dir):
     household_config, report = check_households(
         write_block(rules_file="missing.yaml")
     )
     assert household_config is None
     assert problem_lines(report) == [
-        ("households.rules_file", "not found; tried missing.yaml, data/missing.yaml")
+        ("households.rules_file", f"not found: {working_dir / 'missing.yaml'}")
     ]
 
 
-def test_rules_file_empty_is_warning_and_disables_rules(write_block):
+def test_rules_file_empty_is_warning_and_disables_rules(write_block, working_dir):
     household_config, report = check_households(
         write_block(rules_text="# nothing\n")
     )
     assert not report.problems
     assert household_config.rules_path is None
     assert warning_lines(report) == [
-        ("households.rules_file", "rules.yaml is empty; relationship rules disabled")
+        ("households.rules_file", f"{working_dir / 'rules.yaml'} is empty; relationship rules disabled")
     ]
 
 
-def test_rules_file_not_mapping_is_problem(write_block):
+def test_rules_file_not_mapping_is_problem(write_block, working_dir):
     household_config, report = check_households(
         write_block(rules_text="- enabled\n")
     )
     assert household_config is None
     assert problem_lines(report) == [
-        ("households.rules_file", "rules.yaml must hold a mapping; got a list")
+        ("households.rules_file", f"{working_dir / 'rules.yaml'} must hold a mapping; got a list")
     ]
 
 
-def test_rules_file_invalid_yaml_is_problem(write_block):
+def test_rules_file_invalid_yaml_is_problem(write_block, working_dir):
     household_config, report = check_households(
         write_block(rules_text="enabled: [unclosed\n")
     )
     assert household_config is None
     assert problem_lines(report) == [
-        ("households.rules_file", "rules.yaml is not valid YAML at line 2, column 1")
+        ("households.rules_file", f"{working_dir / 'rules.yaml'} is not valid YAML at line 2, column 1")
     ]
 
 
@@ -539,8 +563,9 @@ def test_directory_as_file_is_problem(write_block, working_dir, key):
         write_block(**{key: "folder.yaml"})
     )
     assert household_config is None
-    assert [problem_key for problem_key, _ in problem_lines(report)] == [f"households.{key}"]
-    assert problem_lines(report)[0][1].startswith("folder.yaml could not be read: ")
+    assert problem_lines(report) == [
+        (f"households.{key}", f"a folder, not a file: {working_dir / 'folder.yaml'}")
+    ]
 
 
 def test_non_utf8_file_is_problem(write_block, working_dir):
@@ -549,7 +574,7 @@ def test_non_utf8_file_is_problem(write_block, working_dir):
     household_config, report = check_households(block)
     assert household_config is None
     assert problem_lines(report) == [
-        ("households.config_file", "households.yaml could not be read: not UTF-8 text")
+        ("households.config_file", f"{working_dir / 'households.yaml'} could not be read: not UTF-8 text")
     ]
 
 
@@ -581,8 +606,7 @@ def test_data_file_bad_shape_is_problem(write_block, value, shown):
     ]
 
 
-def test_data_file_shape_checked_without_data_dir(write_block):
-    block = write_block(data_file=["a.csv", 3.5])
-    del block["data_dir"]
+def test_data_file_shape_checked_with_a_failed_data_dir(write_block):
+    block = write_block(data_dir=["d"], data_file=["a.csv", 3.5])
     _, report = check_households(block)
     assert [key for key, _ in problem_lines(report)] == ["households.data_dir", "households.data_file"]

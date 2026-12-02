@@ -4,7 +4,6 @@ import pytest
 
 from may.geography.venue_manager import (
     DEFAULT_CONFIG_FILE,
-    DEFAULT_DATA_DIR,
     VenueManager,
 )
 from may.preflight.context import ConfigContext, StageNotParsed
@@ -64,12 +63,12 @@ BATCH_PUB = "venue_types:\n  pub:\n    batch_mode: true\n    filename: 'pubs_{un
 # --- block and file ------------------------------------------------------------------
 
 
-def test_empty_venue_types_is_clean_and_parsed(write_config):
+def test_empty_venue_types_is_clean_and_parsed(write_config, working_dir):
     venue_config, report = preflight(write_config("venue_types: {}\n"))
     assert not report.problems and not report.warnings
     assert venue_config.venue_types == {}
-    assert venue_config.config_path == "venues.yaml"
-    assert venue_config.data_dir == "data"
+    assert venue_config.config_path == str(working_dir / "venues.yaml")
+    assert venue_config.data_dir == str(working_dir / "data")
 
 
 def test_blank_venue_types_is_problem(write_config):
@@ -94,29 +93,29 @@ def test_config_file_not_found_is_problem(working_dir):
     venue_config, report = preflight({"data_dir": "data", "config_file": "missing.yaml"})
     assert venue_config is None
     assert problem_lines(report) == [
-        ("venues.config_file", "not found; tried missing.yaml, data/missing.yaml")
+        ("venues.config_file", f"not found: {working_dir / 'missing.yaml'}")
     ]
 
 
-def test_invalid_yaml_is_problem_with_line_and_column(write_config):
+def test_invalid_yaml_is_problem_with_line_and_column(write_config, working_dir):
     venue_config, report = preflight(write_config("venue_types:\n  pub: [unclosed\n"))
     assert venue_config is None
     assert problem_lines(report) == [
-        ("venues.config_file", "venues.yaml is not valid YAML at line 3, column 1")
+        ("venues.config_file", f"{working_dir / 'venues.yaml'} is not valid YAML at line 3, column 1")
     ]
 
 
-def test_empty_file_is_problem(write_config):
+def test_empty_file_is_problem(write_config, working_dir):
     venue_config, report = preflight(write_config("# nothing here\n"))
     assert venue_config is None
-    assert problem_lines(report) == [("venues.config_file", "venues.yaml is empty")]
+    assert problem_lines(report) == [("venues.config_file", f"{working_dir / 'venues.yaml'} is empty")]
 
 
-def test_top_level_not_mapping_is_problem(write_config):
+def test_top_level_not_mapping_is_problem(write_config, working_dir):
     venue_config, report = preflight(write_config("- pub\n- school\n"))
     assert venue_config is None
     assert problem_lines(report) == [
-        ("venues.config_file", "venues.yaml must hold a mapping; got a list")
+        ("venues.config_file", f"{working_dir / 'venues.yaml'} must hold a mapping; got a list")
     ]
 
 
@@ -148,37 +147,36 @@ def test_empty_data_dir_is_problem(write_config):
 
 def test_whole_number_data_dir_and_config_file_read_as_text(working_dir):
     (working_dir / "2021").mkdir()
-    (working_dir / "2021" / "1911").write_text("venue_types: {}\n")
+    (working_dir / "1911").write_text("venue_types: {}\n")
     venue_config, report = preflight({"data_dir": 2021, "config_file": 1911})
     assert not report.problems
-    assert venue_config.data_dir == "2021"
-    assert venue_config.config_path == os.path.join("2021", "1911")
+    assert venue_config.data_dir == str(working_dir / "2021")
+    assert venue_config.config_path == str(working_dir / "1911")
 
 
-def test_config_only_under_data_dir_is_found(working_dir):
+def test_config_only_under_data_dir_is_not_found(working_dir):
     (working_dir / "data").mkdir()
     (working_dir / "data" / "venues.yaml").write_text("venue_types: {}\n")
     venue_config, report = preflight({"data_dir": "data", "config_file": "venues.yaml"})
-    assert not report.problems
-    assert venue_config.config_path == os.path.join("data", "venues.yaml")
+    assert venue_config is None
+    assert problem_lines(report) == [("venues.config_file", f"not found: {working_dir / 'venues.yaml'}")]
 
 
 def test_empty_block_uses_defaults(working_dir):
-    default_dir = working_dir / DEFAULT_DATA_DIR
-    default_dir.mkdir(parents=True)
-    (default_dir / DEFAULT_CONFIG_FILE).write_text("venue_types: {}\n")
+    (working_dir / DEFAULT_CONFIG_FILE).write_text("venue_types: {}\n")
     venue_config, report = preflight({})
     assert not report.problems
-    assert venue_config.data_dir == DEFAULT_DATA_DIR
-    assert venue_config.config_path == os.path.join(DEFAULT_DATA_DIR, DEFAULT_CONFIG_FILE)
+    assert venue_config.data_dir == str(working_dir)
+    assert venue_config.config_path == str(working_dir / DEFAULT_CONFIG_FILE)
 
 
 def test_directory_as_config_file_is_problem(working_dir):
     (working_dir / "venues.yaml").mkdir()
     venue_config, report = preflight({"data_dir": "data", "config_file": "venues.yaml"})
     assert venue_config is None
-    assert [key for key, _ in problem_lines(report)] == ["venues.config_file"]
-    assert problem_lines(report)[0][1].startswith("venues.yaml could not be read: ")
+    assert problem_lines(report) == [
+        ("venues.config_file", f"a folder, not a file: {working_dir / 'venues.yaml'}")
+    ]
 
 
 def test_non_utf8_config_file_is_problem(working_dir):
@@ -186,7 +184,7 @@ def test_non_utf8_config_file_is_problem(working_dir):
     venue_config, report = preflight({"data_dir": "data", "config_file": "venues.yaml"})
     assert venue_config is None
     assert problem_lines(report) == [
-        ("venues.config_file", "venues.yaml could not be read: not UTF-8 text")
+        ("venues.config_file", f"{working_dir / 'venues.yaml'} could not be read: not UTF-8 text")
     ]
 
 

@@ -7,10 +7,9 @@ import glob
 import pytest
 import yaml
 
-from may.utils import path_resolver as pr
 from may.venue_distributor import DistributorConfigError
 from may.venue_distributor.multi_venue_distributor import MultiVenueDistributor
-from tests.test_unit.may.venue_distributor.distributor_checks import UNKNOWN_GEOGRAPHY, parse_report, from_config, keys, write
+from tests.test_unit.may.venue_distributor.distributor_checks import UNKNOWN_GEOGRAPHY, parse_report, from_config, keys, shipped_roots, write
 
 VALID = "distributor_type: multi_venue\nactivity_map_key: leisure\nvenue_types: [cinema, gym]\n"
 
@@ -98,7 +97,6 @@ def test_a_participation_filter_with_its_file_present_has_no_findings(tmp_path):
 @pytest.mark.parametrize("lines, key", [
     (PARTICIPATION[1:], "data_file"),
     (["data_file: absent.csv"] + PARTICIPATION[1:], "data_file"),
-    (["data_file: [gym.csv]"] + PARTICIPATION[1:], "data_file"),
     (['data_file: ""'] + PARTICIPATION[1:], "data_file"),
     (["data_file: []"] + PARTICIPATION[1:], "data_file"),
     (["data_file: FOLDER"] + PARTICIPATION[1:], "data_file"),
@@ -107,7 +105,7 @@ def test_a_participation_filter_with_its_file_present_has_no_findings(tmp_path):
     (PARTICIPATION[:2] + ["  person_attribute: sex"], "probability_column"),
     (PARTICIPATION + ["row_filters:", "  - person_attribute: age", "    csv_column: age_band", "    match_type: fuzzy"],
      "row_filters[1].match_type"),
-], ids=["no_data_file", "missing_data_file", "list_data_file", "empty_data_file", "empty_list_data_file",
+], ids=["no_data_file", "missing_data_file", "empty_data_file", "empty_list_data_file",
          "folder_data_file", "mapping_data_file", "no_probability_column", "no_column_rule", "match_type"])
 def test_a_bad_participation_filter_is_a_problem(tmp_path, lines, key):
     report = preflight(write(tmp_path, participation(tmp_path, lines)))
@@ -137,24 +135,14 @@ def test_a_bad_venue_type_leaves_venue_type_config_names_unchecked(tmp_path):
     assert keys(report.problems) == ["venue_types[1]"]
 
 
-@pytest.fixture
-def scenario_roots():
-    """Path tokens resolved as `create_world` does, from each scenario's `data_root`."""
-    previous = pr._resolver
-    yield lambda data_root: pr.init(config_root="configs", data_root=data_root, output_root="output")
-    pr._resolver = previous
-
-
 def _multi_venue_configs():
     paths = sorted(glob.glob("configs/*/distributors/*.yaml") + glob.glob("configs/1911/*distributor*.yaml"))
     return [path for path in paths if yaml.safe_load(open(path)).get("distributor_type") == "multi_venue"]
 
 
 @pytest.mark.parametrize("path", _multi_venue_configs())
-def test_shipped_multi_venue_configs_pass(path, scenario_roots):
-    scenario_roots("data" if path.startswith("configs/2021") else None)
-
-    assert parse_report(MultiVenueDistributor, path).problems == []
+def test_shipped_multi_venue_configs_pass(path):
+    assert parse_report(MultiVenueDistributor, path, roots=shipped_roots(path)).problems == []
 
 
 @pytest.mark.parametrize("text", [

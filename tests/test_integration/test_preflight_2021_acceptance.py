@@ -37,19 +37,20 @@ PLANTED_FINDINGS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def restore_resolver(monkeypatch):
+    """Preflight sets the transitional path resolver; put it back after each test."""
+    monkeypatch.setattr(pr, "_resolver", pr._resolver)
+
+
 @pytest.fixture
 def scenario_config():
-    """The 2021 world config, with path tokens resolved against a chosen config root."""
-    previous_resolver = pr._resolver
+    """The 2021 world config, its `data_root` pointing at this checkout's data so a copy
+    elsewhere still finds it."""
     with open(f"{SCENARIO_DIR}/config.yaml", encoding="utf-8-sig") as config_file:
         world_config = yaml.safe_load(config_file)
-
-    def with_config_root(config_root):
-        pr.init(config_root=str(config_root), data_root=world_config.get("data_root"), output_root="output")
-        return world_config
-
-    yield with_config_root
-    pr._resolver = previous_resolver
+    world_config["data_root"] = str(Path(SCENARIO_DIR, world_config["data_root"]).resolve())
+    return world_config
 
 
 def _plant(scenario_copy, relative_path, mutate):
@@ -94,21 +95,18 @@ def test_world_configs_are_found():
     assert Path(SCENARIO_DIR, "config.yaml") in _world_config_paths()
 
 
+@pytest.mark.parametrize("from_elsewhere", [False, True], ids=["from_repo_root", "from_elsewhere"])
 @pytest.mark.parametrize("config_path", _world_config_paths(), ids=str)
-def test_every_shipped_world_config_passes_preflight(config_path):
+def test_every_shipped_world_config_passes_preflight(config_path, from_elsewhere, tmp_path, monkeypatch):
     world_config = _load(config_path)
     missing = _missing_data_dirs(world_config)
     if missing:
         pytest.skip(f"data not in this checkout: {missing}")
-    previous_resolver = pr._resolver
-    try:
-        pr.init(
-            config_root=str(config_path.parent), data_root=world_config.get("data_root"),
-            output_root="output",
-        )
-        _, report = check_world_config(world_config)
-    finally:
-        pr._resolver = previous_resolver
+    config_path = config_path.resolve()
+    if from_elsewhere:
+        monkeypatch.chdir(tmp_path)
+
+    _, report = check_world_config(world_config, config_path)
 
     assert report.problems == []
 
@@ -119,7 +117,7 @@ def test_every_planted_step_finding_is_reported_in_one_run(scenario_config, tmp_
     for relative_path, _, mutate, _ in PLANTED_FINDINGS.values():
         _plant(scenario_copy, relative_path, mutate)
 
-    _, report = check_world_config(scenario_config(scenario_copy))
+    _, report = check_world_config(scenario_config, scenario_copy / "config.yaml")
 
     problem_keys = {finding.key for finding in report.problems}
     expected_keys = {

@@ -13,7 +13,6 @@ from may.utils import path_resolver as pr
 
 logger = logging.getLogger("venuemanager")
 
-DEFAULT_DATA_DIR = "data/venues"
 DEFAULT_CONFIG_FILE = "venues_config.yaml"
 
 
@@ -42,7 +41,7 @@ def _parse_batch_pattern(type_reader: ConfigReader, data_dir):
     unit_glob = "*".join(glob.escape(part) for part in pattern.split("{unit}"))
     if not glob.glob(os.path.join(glob.escape(data_dir), unit_glob)):
         type_reader.problem(
-            f"pattern {pattern!r} matched no files in {os.path.abspath(data_dir)}", at="filename"
+            f"pattern {pattern!r} matched no files in {data_dir}", at="filename"
         )
         return FAILED
     return pattern
@@ -449,8 +448,9 @@ class VenueManager(ConfigStage):
     def parse(cls, reader: ConfigReader, context) -> VenueConfig:
         """Read a `venues` block and its YAML file; batch `level`s are checked against
         `context[Geography]`."""
-        data_dir = reader.data_dir(default=DEFAULT_DATA_DIR)
-        file_reader = reader.config_file("config_file", data_dir=data_dir, default=DEFAULT_CONFIG_FILE)
+        file_reader = reader.config_file("config_file", default=DEFAULT_CONFIG_FILE)
+        # Venue files are relative to `data_dir`, else to the venue config file.
+        data_dir = reader.data_dir(folder=file_reader.folder)
         type_readers = file_reader.entries("venue_types", give="a mapping of venue types")
         venue_types = venue_paths = FAILED
         if type_readers is not FAILED:

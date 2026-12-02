@@ -23,7 +23,6 @@ from may.utils import path_resolver as pr
 
 logger = logging.getLogger("population")
 
-DEFAULT_DATA_DIR = "data/population"
 DEFAULT_TYPE = "matrix"
 VALID_TYPES = ("matrix", "explicit", "explicit_batch")
 DEFAULT_MALE_FILE = "demographics_male.csv"
@@ -53,7 +52,7 @@ class PopulationConfigError(ConfigError, PopulationError):
 class PopulationConfig:
     """Parsed `population` config block; read by `PopulationManager.parse`.
 
-    `data_dir` is `${...}`-resolved. Data files (`filename`, `male_file`,
+    `data_dir` is absolute: as written, relative to its file; absent, that file's folder. Data files (`filename`, `male_file`,
     `female_file`) are lists of absolute paths, checked to exist. Keys the chosen
     type ignores are `None` (`{}` for `column_mapping`). Fields of a block with
     problems may be `FAILED`."""
@@ -73,10 +72,10 @@ def _check_batch_data_dir(reader: ConfigReader, data_dir) -> None:
     if data_dir is FAILED:
         return
     if not os.path.isdir(data_dir):
-        reader.problem(f"{os.path.abspath(data_dir)} not found", at="data_dir")
+        reader.problem(f"{data_dir} not found", at="data_dir")
     elif not glob.glob(os.path.join(glob.escape(data_dir), BATCH_FILE_PATTERN)):
         reader.problem(
-            f"no {BATCH_FILE_PATTERN} files in {os.path.abspath(data_dir)}; "
+            f"no {BATCH_FILE_PATTERN} files in {data_dir}; "
             "type 'explicit_batch' reads one per unit of `level`",
             at="data_dir",
         )
@@ -159,10 +158,10 @@ class PopulationManager(ConfigStage):
         if not reader.keys():
             reader.warning(
                 f"no population settings; defaults in use: type {DEFAULT_TYPE!r}, "
-                f"data_dir {DEFAULT_DATA_DIR!r}, files {DEFAULT_MALE_FILE!r} / "
+                f"files {DEFAULT_MALE_FILE!r} / "
                 f"{DEFAULT_FEMALE_FILE!r}"
             )
-        data_dir = reader.data_dir(default=DEFAULT_DATA_DIR)
+        data_dir = reader.data_dir()
         population_type = reader.one_of("type", VALID_TYPES, default=DEFAULT_TYPE)
         if population_type is FAILED:
             return PopulationConfig(data_dir=data_dir, type=FAILED)

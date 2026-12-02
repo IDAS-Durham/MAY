@@ -1,7 +1,6 @@
 import pytest
 
 from may.population.population import (
-    DEFAULT_DATA_DIR,
     DEFAULT_FEMALE_FILE,
     DEFAULT_MALE_FILE,
     DEFAULT_TYPE,
@@ -9,6 +8,7 @@ from may.population.population import (
 )
 from may.preflight.context import ConfigContext, StageNotParsed
 from may.utils import path_resolver
+from may.preflight.roots import Roots
 from tests.test_unit.may.config_contexts import geography_context
 
 BLANK_OPTIONAL = "left blank; give a value, or remove the key to use the default"
@@ -119,7 +119,7 @@ def assert_single_warning(block, key):
 def test_clean_matrix_block_is_clean_and_parsed(working_dir):
     population_config, report = parse(matrix_block())
     assert not report.problems and not report.warnings
-    assert population_config.data_dir == "data/population"
+    assert population_config.data_dir == str(working_dir / "data" / "population")
     assert population_config.type == "matrix"
     assert population_config.male_file == [data_path(working_dir, "EW_demographics_male.csv")]
     assert population_config.female_file == [data_path(working_dir, "EW_demographics_female.csv")]
@@ -128,11 +128,11 @@ def test_clean_matrix_block_is_clean_and_parsed(working_dir):
     assert population_config.level is None
 
 
-def test_clean_batch_block_is_clean_and_parsed():
+def test_clean_batch_block_is_clean_and_parsed(working_dir):
     population_config, report = parse(batch_block())
     assert not report.problems and not report.warnings
     assert population_config.type == "explicit_batch"
-    assert population_config.data_dir == "1911_data/population"
+    assert population_config.data_dir == str(working_dir / "1911_data" / "population")
     assert population_config.column_mapping == {"age": "Age", "sex": "Sex", "Occode": "Occode"}
     assert population_config.level == "MGU"
 
@@ -153,13 +153,15 @@ def test_key_path_can_be_overridden():
 
 def test_paths_are_resolved(working_dir):
     data_root = str(working_dir / "data")
+    # Transitional: data files still replace roots through the path resolver (plan Phase 2).
     path_resolver.init(config_root="/config", data_root=data_root, output_root="/out")
     population_config, report = parse(
         matrix_block(
             data_dir="${data_root}/population",
             demographics_male_file=["${data_root}/population/a.csv", "b.csv"],
             demographics_female_file="${data_root}/population/people.csv",
-        )
+        ),
+        geography_context(roots=Roots.for_world_config(working_dir / "config.yaml", data_root=data_root)),
     )
     assert not report.problems
     assert population_config.data_dir == f"{data_root}/population"
@@ -174,13 +176,15 @@ def test_paths_are_resolved(working_dir):
 
 
 def test_empty_block_warns_defaults_in_use(working_dir):
+    for name in (DEFAULT_MALE_FILE, DEFAULT_FEMALE_FILE):
+        (working_dir / name).write_text("")
     message = assert_single_warning({}, "")
     assert "default" in message
     population_config, _ = parse({})
     assert population_config.type == DEFAULT_TYPE == "matrix"
-    assert population_config.data_dir == DEFAULT_DATA_DIR
-    assert population_config.male_file == [data_path(working_dir, DEFAULT_MALE_FILE)]
-    assert population_config.female_file == [data_path(working_dir, DEFAULT_FEMALE_FILE)]
+    assert population_config.data_dir == str(working_dir)
+    assert population_config.male_file == [str(working_dir / DEFAULT_MALE_FILE)]
+    assert population_config.female_file == [str(working_dir / DEFAULT_FEMALE_FILE)]
 
 
 @pytest.mark.parametrize(
@@ -219,7 +223,7 @@ def test_data_dir_whole_number_is_read_as_text(working_dir):
         (working_dir / "5" / name).write_text("")
     population_config, report = parse(matrix_block(data_dir=5))
     assert not report.problems
-    assert population_config.data_dir == "5"
+    assert population_config.data_dir == str(working_dir / "5")
 
 
 def test_failed_data_dir_checks_file_shape_only():

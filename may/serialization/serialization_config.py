@@ -41,8 +41,14 @@ class SerialisationConfig:
 
         Findings are keyed `schema` (the file) and `schema (<found path>): <section>`."""
         report = PreflightReport()
-        file_reader = ConfigReader({}, "", report).root_config_file("schema", path)
-        schema = parse_schema(file_reader)
+        path_text = os.fspath(path)
+        # A path from code is absolute or relative to the working dir; it has no `${...}` roots.
+        if isinstance(path_text, str) and "${" in path_text:
+            report.problem("schema", "a path from code has no ${...} roots; give the path itself")
+            schema = None
+        else:
+            file_reader = ConfigReader({}, "", report).root_config_file("schema", path_text)
+            schema = parse_schema(file_reader)
         if report.has_problems:
             error = SerialisationError(f"Serialisation schema {path} cannot be used:\n\n{report.body()}")
             error.report = report

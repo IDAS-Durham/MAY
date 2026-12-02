@@ -32,7 +32,7 @@ def test_venue_manager_load_from_yaml(loaded_geography):
     - is_residence mapping
     """
     vm = VenueManager.from_config(
-        {"data_dir": "tests/test_data/micro_world/venues", "config_file": "test_venues_config.yaml"},
+        {"data_dir": "tests/test_data/micro_world/venues", "config_file": "tests/test_data/micro_world/venues/test_venues_config.yaml"},
         geography_context(levels=loaded_geography.levels),
         geography=loaded_geography,
     )

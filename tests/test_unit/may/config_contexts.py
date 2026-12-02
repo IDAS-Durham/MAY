@@ -6,14 +6,15 @@ from may.preflight.context import ConfigContext
 DEFAULT_LEVELS = ("SGU", "MGU", "LGU")
 
 
-def geography_context(levels=DEFAULT_LEVELS, world_config=None, extra_results=None) -> ConfigContext:
+def geography_context(levels=DEFAULT_LEVELS, world_config=None, extra_results=None, roots=None) -> ConfigContext:
     """A context holding a real `GeographyConfig` with `levels`; `levels=None` = geography failed.
 
-    `extra_results` maps further stage classes to their results, in build order."""
+    `extra_results` maps further stage classes to their results, in build order; `roots` the
+    world config's (default: a stand-in in the working dir)."""
     geography_config = None
     if levels is not None:
         geography_config = GeographyConfig(
             data_dir="data/geography", levels=list(levels), hierarchy_file=[], coord_files={}, filters=None
         )
     results = {Geography: geography_config, **(extra_results or {})}
-    return ConfigContext(world_config=world_config, results=results)
+    return ConfigContext(world_config=world_config, results=results, roots=roots)

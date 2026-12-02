@@ -6,12 +6,11 @@ import glob
 
 import pytest
 
-from may.utils import path_resolver as pr
 from may.utils.stacked_input import StackedInputError
 from may.venue_distributor import DistributorConfigError
 from may.venue_distributor.route_distributor import RouteDistributor
 from tests.test_unit.may.config_contexts import geography_context
-from tests.test_unit.may.venue_distributor.distributor_checks import UNKNOWN_GEOGRAPHY, parse_report, from_config, keys, write
+from tests.test_unit.may.venue_distributor.distributor_checks import UNKNOWN_GEOGRAPHY, parse_report, from_config, keys, shipped_roots, write
 
 SOURCES = (
     "origin_source:\n  type: ancestor\n  from: geographical_unit\n  level: MGU\n"
@@ -200,19 +199,9 @@ def test_several_problems_in_one_file_are_all_reported(tmp_path):
     assert sorted(keys(report.problems)) == ["leg_venue_type", "legs_table", "pool_rule.speed_kmh"]
 
 
-@pytest.fixture
-def scenario_roots():
-    """Path tokens resolved as `create_world` does, from each scenario's `data_root`."""
-    previous = pr._resolver
-    yield lambda data_root: pr.init(config_root="configs", data_root=data_root, output_root="output")
-    pr._resolver = previous
-
-
 @pytest.mark.parametrize("path", sorted(glob.glob("configs/2021/distributors/route_*.yaml")))
-def test_shipped_route_configs_pass(path, scenario_roots):
-    scenario_roots("data")
-
-    assert parse_report(RouteDistributor, path).problems == []
+def test_shipped_route_configs_pass(path):
+    assert parse_report(RouteDistributor, path, roots=shipped_roots(path)).problems == []
 
 
 @pytest.mark.parametrize("text", [

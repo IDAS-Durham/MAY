@@ -1080,12 +1080,14 @@ def _check_data_sources(reader, context):
 
 
 def _check_data_file(file_reader, context):
-    """A data file exists (not opened) and the geo levels it names are known."""
-    path = file_reader.path("path", give="a data file path")
-    if path == "":
-        file_reader.problem("must not be empty; give a data file path", at="path")
-    elif path is not FAILED and not Path(path).exists():
-        file_reader.problem(f"data file not found: {path}", at="path")
+    """A data file exists (not opened), relative to its attribute config, and the geo levels
+    it names are known. The found path is written back for the build."""
+    if isinstance(file_reader.value("path"), list):
+        file_reader.problem("must be a path; got a list", at="path")
+    else:
+        paths = file_reader.data_file("path", file_reader.folder, give="a data file path")
+        if paths is not FAILED:
+            file_reader.value()["path"] = paths[0]
     check_geo_level(file_reader, "destination_level", context)
     if isinstance(file_reader.value("geographical_unit_column"), dict):
         check_geo_level(file_reader.section("geographical_unit_column"), "level", context)

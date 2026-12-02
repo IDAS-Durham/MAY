@@ -31,19 +31,18 @@ def build_household_distributor(block, geography, population, venue_manager):
     return HouseholdDistributor(geography, population, venue_manager, household_config(block))
 
 
-def check_strategy(path, data_dir=None, context=None):
-    """`(ParsedStrategy | None, report)` from reading `path` as a strategy file found under
-    `data_dir`, keyed `config`."""
+def check_strategy(path, context=None):
+    """`(ParsedStrategy | None, report)` from reading `path` as a strategy file, keyed `config`."""
     report = PreflightReport()
-    reader = ConfigReader({}, "", report).root_config_file("config", path, data_dir=data_dir)
+    reader = ConfigReader({}, "", report).root_config_file("config", path)
     result = None if reader.failed else parse_strategy(reader, context or geography_context(levels=None))
     if report.has_problems:
         return None, report
     return result, report
 
 
-def parsed_strategy(path, data_dir=None):
+def parsed_strategy(path):
     """The parsed strategy file; `AssertionError` naming every problem otherwise."""
-    result, report = check_strategy(path, data_dir)
+    result, report = check_strategy(path)
     assert result is not None, report.format()
     return result

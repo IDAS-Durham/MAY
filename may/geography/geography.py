@@ -11,7 +11,6 @@ from may.utils.yaml_loader import unreadable_file_message
 
 logger = logging.getLogger("geography")
 
-DEFAULT_DATA_DIR = "data/geography"
 
 
 class GeographyError(Exception):
@@ -115,7 +114,7 @@ def _parse_filter(reader: ConfigReader, levels, data_dir) -> Optional[dict]:
     if codes_file is FAILED:
         codes = FAILED
     elif codes_file is not None:
-        codes = _read_filter_file(filter_reader, codes_file, data_dir)
+        codes = _read_filter_file(filter_reader, data_dir)
     elif inline_codes is not None:
         codes = inline_codes
     else:
@@ -132,17 +131,14 @@ def _parse_filter(reader: ConfigReader, levels, data_dir) -> Optional[dict]:
     return {"level": level, "codes": codes}
 
 
-def _read_filter_file(filter_reader: ConfigReader, codes_file: str, data_dir):
-    """Sorted codes in the filter file, found in the working dir then `data_dir`.
+def _read_filter_file(filter_reader: ConfigReader, data_dir):
+    """Sorted codes in the filter file, a data file under `data_dir`.
 
     `FAILED` with a problem; `FAILED` with none when the data dir failed."""
-    if data_dir is FAILED:
+    found_paths = filter_reader.data_file("file", data_dir, give="a path")
+    if found_paths is FAILED:
         return FAILED
-    try:
-        found_path = pr.find_config_file(codes_file, data_dir)
-    except pr.ConfigFileNotFoundError as error:
-        filter_reader.problem(str(error), at="file")
-        return FAILED
+    found_path = found_paths[0]
     try:
         return sorted(Geography.load_codes_from_file(found_path))
     except (OSError, UnicodeDecodeError) as error:
@@ -222,7 +218,7 @@ class Geography(ConfigStage):
     @classmethod
     def parse(cls, reader: ConfigReader, context) -> GeographyConfig:
         """Read a `geography` block. Fields of a block with problems may be `FAILED`."""
-        data_dir = reader.data_dir(default=DEFAULT_DATA_DIR)
+        data_dir = reader.data_dir()
         levels = _parse_levels(reader)
         hierarchy_file = reader.data_file("hierarchy_file", data_dir, give="a path or a list of paths")
         coord_files = _parse_coord_files(reader, levels, data_dir)

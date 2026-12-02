@@ -65,7 +65,7 @@ def test_romantic_distributor_exhaustion(mock_romantic_world):
     from may.relationships.romantic_relationships.romantic_distributor import RomanticDistributor
     config_path = str(Path(__file__).parent.parent / "test_data" / "micro_world" / "relationships" / "test_romantic_config.yaml")
 
-    distributor = RomanticDistributor(mock_romantic_world, config_path)
+    distributor = RomanticDistributor(mock_romantic_world, yaml.safe_load(Path(config_path).read_text()))
     distributor.distribute_all()
     
     people = mock_romantic_world.population.people
@@ -152,9 +152,9 @@ def test_romantic_distributor_handles_75plus_via_extrapolation():
     cfg["data_sources"]["demographic_distribution"]["path"] = str(
         REPO_ROOT / "data/population/sexual_orientation/orientation_prevalence_synthetic.csv"
     )
-    cfg["data_sources"]["geo_distribution"]["path"] = str(
+    cfg["data_sources"]["geo_distribution"]["path"] = [str(
         REPO_ROOT / "data/population/sexual_orientation/EW_orientation_by_mgu.csv"
-    )
+    )]
 
     people = [
         MockPerson(1, 80, "male", geographical_unit=geo),
@@ -203,7 +203,7 @@ def test_relationship_rules_resolves_same_category_per_area(tmp_path):
         "rules: []\n"
         "same_category_sources:\n"
         "  - attribute: sex\n"
-        f"    csv_path: {sex_csv}\n"
+        f"    csv_path: [{sex_csv}]\n"
         "    geo_code_column: geo_unit\n"
         "    geo_level: MGU\n"
         "    formula:\n"
@@ -212,7 +212,7 @@ def test_relationship_rules_resolves_same_category_per_area(tmp_path):
         "      - column: bisexual\n"
         "        weight: 0.5\n"
         "  - attribute: religion\n"
-        f"    csv_path: {religion_csv}\n"
+        f"    csv_path: [{religion_csv}]\n"
         "    geo_code_column: geo_unit\n"
         "    geo_level: MGU\n"
         "    formula:\n"
@@ -233,7 +233,7 @@ def test_relationship_rules_resolves_same_category_per_area(tmp_path):
 
     validator = RelationshipRulesValidator(
         categories=[],
-        config_file=str(cfg_path),
+        config=yaml.safe_load(cfg_path.read_text()),
         geography=geography,
     )
 

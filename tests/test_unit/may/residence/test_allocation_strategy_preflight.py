@@ -1,6 +1,6 @@
 """
 `AllocationStrategy` is the residence step: it reads the world config's `households`
-block, then the step's allocation-strategy YAML, found under `households.data_dir`.
+block, then the step's allocation-strategy YAML.
 Both are checked before any household data is loaded; the build uses what was parsed.
 """
 from unittest.mock import MagicMock, patch
@@ -37,9 +37,9 @@ def reset_resolver(monkeypatch):
 def working_dir(tmp_path, monkeypatch):
     working = tmp_path / "working"
     (working / "data").mkdir(parents=True)
-    (working / "data" / "households.yaml").write_text(HOUSEHOLD_CONFIG)
+    (working / "households.yaml").write_text(HOUSEHOLD_CONFIG)
     (working / "data" / "households.csv").write_text("geo_unit\n")
-    (working / "data" / "rules.yaml").write_text("enabled: true\n")
+    (working / "rules.yaml").write_text("enabled: true\n")
     monkeypatch.chdir(working)
     return working
 
@@ -74,26 +74,26 @@ def keys(findings):
 
 
 def test_clean_step_gives_households_and_strategy(working_dir):
-    (working_dir / "data" / "strategy.yaml").write_text(GOOD_STRATEGY)
+    (working_dir / "strategy.yaml").write_text(GOOD_STRATEGY)
 
     result, report = preflight()
 
     assert report.problems == [] and report.warnings == []
     assert isinstance(result, ParsedResidence)
-    assert result.households.config_path == "data/households.yaml"
+    assert result.households.config_path == str(working_dir / "households.yaml")
     assert result.strategy == ParsedStrategy(
-        "data/strategy.yaml", {"steps": [{"name": "everyone", "type": "household"}]}
+        str(working_dir / "strategy.yaml"), {"steps": [{"name": "everyone", "type": "household"}]}
     )
 
 
 def test_strategy_findings_are_keyed_under_the_step_and_its_found_file(working_dir):
-    (working_dir / "data" / "strategy.yaml").write_text("steps: household\n")
+    (working_dir / "strategy.yaml").write_text("steps: household\n")
 
     result, report = preflight()
 
     assert result is None
     assert lines(report.problems) == [
-        (f"{KEY_PATH} (data/strategy.yaml): steps", "must be a list; got text 'household'")
+        (f"{KEY_PATH} (strategy.yaml): steps", "must be a list; got text 'household'")
     ]
 
 
@@ -101,7 +101,7 @@ def test_missing_strategy_file_is_one_problem_at_the_step(working_dir):
     result, report = preflight("gone.yaml")
 
     assert result is None
-    assert lines(report.problems) == [(KEY_PATH, "not found; tried gone.yaml, data/gone.yaml")]
+    assert lines(report.problems) == [(KEY_PATH, f"not found: {working_dir / 'gone.yaml'}")]
 
 
 def test_households_problem_skips_the_strategy(working_dir):
@@ -109,12 +109,12 @@ def test_households_problem_skips_the_strategy(working_dir):
 
     assert result is None
     assert lines(report.problems) == [
-        ("households.config_file", "not found; tried missing.yaml, data/missing.yaml")
+        ("households.config_file", f"not found: {working_dir / 'missing.yaml'}")
     ]
 
 
 def test_blank_households_block_is_one_problem(working_dir):
-    (working_dir / "data" / "strategy.yaml").write_text(GOOD_STRATEGY)
+    (working_dir / "strategy.yaml").write_text(GOOD_STRATEGY)
     context = geography_context(world_config={"households": None})
 
     result, report = preflight(context=context)
@@ -124,18 +124,18 @@ def test_blank_households_block_is_one_problem(working_dir):
 
 
 def test_absent_households_block_reports_its_required_keys(working_dir):
-    (working_dir / "data" / "strategy.yaml").write_text(GOOD_STRATEGY)
+    (working_dir / "strategy.yaml").write_text(GOOD_STRATEGY)
 
     result, report = preflight(context=geography_context(world_config={}))
 
     assert result is None
     assert [finding.key for finding in report.problems] == [
-        "households.data_dir", "households.config_file", "households.data_file",
+        "households.config_file", "households.data_file",
     ]
 
 
 def test_households_strategy_file_is_ignored(working_dir):
-    (working_dir / "data" / "strategy.yaml").write_text(GOOD_STRATEGY)
+    (working_dir / "strategy.yaml").write_text(GOOD_STRATEGY)
 
     result, report = preflight(context=world_context(strategy_file="other.yaml"))
 
@@ -145,21 +145,21 @@ def test_households_strategy_file_is_ignored(working_dir):
 
 def test_mixture_geo_level_is_checked_against_the_context_geography(working_dir):
     (working_dir / "shares.csv").write_text("")
-    (working_dir / "data" / "strategy.yaml").write_text(
+    (working_dir / "strategy.yaml").write_text(
         GOOD_STRATEGY + "mixture: {file: shares.csv, geo_level: MSOA}\n"
     )
 
     _, report = preflight()
 
     assert lines(report.problems) == [(
-        f"{KEY_PATH} (data/strategy.yaml): mixture.geo_level",
+        f"{KEY_PATH} (strategy.yaml): mixture.geo_level",
         "unknown geo level 'MSOA'; expected one of ['LGU', 'MGU', 'SGU']",
     )]
 
 
 def test_from_config_raises_residence_config_error_on_a_geo_level_problem(working_dir):
     (working_dir / "shares.csv").write_text("")
-    (working_dir / "data" / "strategy.yaml").write_text(
+    (working_dir / "strategy.yaml").write_text(
         GOOD_STRATEGY + "mixture: {file: shares.csv, geo_level: MSOA}\n"
     )
 
@@ -171,7 +171,7 @@ def test_from_config_raises_residence_config_error_on_a_geo_level_problem(workin
 
 
 def test_allocate_sets_up_households_with_the_parsed_residence(working_dir):
-    (working_dir / "data" / "strategy.yaml").write_text(GOOD_STRATEGY)
+    (working_dir / "strategy.yaml").write_text(GOOD_STRATEGY)
     parsed, _ = preflight()
     world = MagicMock()
 

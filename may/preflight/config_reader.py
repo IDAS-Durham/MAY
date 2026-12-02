@@ -8,6 +8,10 @@ Blank, absent and wrong-type values mean the same thing at every key in every st
 - wrong type is a problem; the only coercion is a whole number read as text, which is
   written back as text, so the build gets what preflight accepted.
 
+A path is found once: `${...}` roots replaced, then a relative path joined to the folder of
+the file the reader reads (the world config's for its blocks). A reader built in code stands
+in a world config in the working dir.
+
 A key with a problem reads as `FAILED`. A failed section or config file gives an inert
 reader whose reads return `FAILED` and record nothing, so one mistake gives one finding.
 """
@@ -19,6 +23,7 @@ import os
 import yaml
 
 from may.preflight.report import PreflightReport
+from may.preflight.roots import FAILED_ROOT, RootError, Roots, folder_of
 from may.utils import path_resolver as pr
 from may.utils.yaml_loader import invalid_yaml_message, load_yaml, unreadable_file_message
 
@@ -124,11 +129,15 @@ def wrong_type_message(expected: str, value, hint: str = None) -> str:
 class ConfigReader:
     """One place in the config. Reads record findings at their key path in the shared report."""
 
-    def __init__(self, value, key_path: str, report: PreflightReport, data_dir=None):
+    def __init__(self, value, key_path: str, report: PreflightReport, roots: Roots = None, folder: str = None):
         self._value = value
         self.key_path = key_path
         self._report = report
-        self._data_dir = data_dir
+        if roots is None:
+            roots = Roots.for_world_config(os.path.join(os.getcwd(), "config.yaml"))
+        self._roots = roots
+        # Relative paths written here are relative to this folder.
+        self._folder = roots.world_config_folder if folder is None else folder
         # A config file's own keys follow its path after `: `, not `.`.
         self._file_root = False
         self._found_path = None
@@ -137,6 +146,11 @@ class ConfigReader:
     def found_path(self):
         """Where a `config_file` reader's file was found; None for any other reader."""
         return self._found_path
+
+    @property
+    def folder(self) -> str:
+        """The folder relative paths written here are relative to."""
+        return self._folder
 
     @property
     def problem_count(self) -> int:
@@ -163,7 +177,7 @@ class ConfigReader:
         return f"{parent_path}[{position}]"
 
     def _reader_at(self, value, key_path: str) -> "ConfigReader":
-        return ConfigReader(value, key_path, self._report, data_dir=self._data_dir)
+        return ConfigReader(value, key_path, self._report, self._roots, self._folder)
 
     def _record(self, key_path: str, message: str) -> None:
         self._report.problem(key_path, message)
@@ -357,29 +371,22 @@ class ConfigReader:
             return FAILED
         return {name: self._to_text(name, self._child_path(name)) for name in self._value}
 
-    def config_file(
-        self, key, data_dir=_WHOLE_VALUE, default=_REQUIRED, give=None, allow_empty=False
-    ) -> "ConfigReader":
-        """Reader over the YAML file `key` names, found once and loaded once.
+    def config_file(self, key, default=_REQUIRED, give=None, allow_empty=False) -> "ConfigReader":
+        """Reader over the YAML file `key` names, found once (as `path`) and loaded once.
 
-        Found absolute as written, else in the working dir, else under the data dir
-        (`data_dir=` or this reader's). Every failure is one problem at `key` and gives
-        an inert reader. A failed data dir gives an inert reader with nothing recorded.
-        Absent with `default=None` gives None. `allow_empty`: an empty file reads as no keys."""
+        Every failure is one problem at `key` and gives an inert reader. Absent with
+        `default=None` gives None; a default is found as if written.
+        `allow_empty`: an empty file reads as no keys."""
         key_path = self._child_path(key)
         written_path = self.name(key, default=default, give=give)
-        if data_dir is _WHOLE_VALUE:
-            data_dir = self._data_dir
         if written_path is None:
             return None
-        return self._file_reader(key_path, written_path, data_dir, allow_empty)
+        return self._file_reader(key_path, written_path, allow_empty)
 
-    def root_config_file(
-        self, key_path: str, written_path, give=None, data_dir=_WHOLE_VALUE
-    ) -> "ConfigReader":
+    def root_config_file(self, key_path: str, written_path, give=None, folder=None) -> "ConfigReader":
         """Reader over the YAML file `written_path` names, as if read by `config_file` at
-        absolute `key_path`: the path written as a step's whole config. Same report; found
-        under `data_dir=` or this reader's data dir.
+        absolute `key_path`: the path written as a step's whole config. Same report; relative
+        to `folder=` when given, else this reader's folder.
         A `Path` from code is taken as its text; a config value must be text."""
         if written_path is None:
             self._record(key_path, f"left blank; give {give or _DEFAULT_NOUN}")
@@ -387,28 +394,58 @@ class ConfigReader:
         if isinstance(written_path, os.PathLike):
             written_path = os.fspath(written_path)
         written_path = self._to_name(written_path, key_path, give or _DEFAULT_NOUN)
-        if data_dir is _WHOLE_VALUE:
-            data_dir = self._data_dir
-        return self._file_reader(key_path, written_path, data_dir)
+        reader = self if folder is None else ConfigReader(self._value, self.key_path, self._report, self._roots, folder)
+        return reader._file_reader(key_path, written_path)
 
-    def _file_reader(self, key_path, written_path, data_dir, allow_empty=False) -> "ConfigReader":
-        if written_path is FAILED or data_dir is FAILED:
+    def _file_reader(self, key_path, written_path, allow_empty=False) -> "ConfigReader":
+        if written_path is FAILED:
             return self._reader_at(_INERT, key_path)
-        config = self._load_config_file(written_path, data_dir, key_path, allow_empty)
+        rooted_path = self._rooted(written_path, key_path)
+        if rooted_path is FAILED:
+            return self._reader_at(_INERT, key_path)
+        found_path = self._found(rooted_path, key_path)
+        if found_path is FAILED:
+            return self._reader_at(_INERT, key_path)
+        config = self._load_config_file(found_path, key_path, allow_empty)
         if config is FAILED:
             return self._reader_at(_INERT, key_path)
-        found_path, mapping = config
-        file_reader = ConfigReader(mapping, f"{key_path} ({found_path})", self._report, data_dir)
+        # Findings in the file name it as written, roots replaced; the build gets `found_path`.
+        file_reader = ConfigReader(
+            config, f"{key_path} ({rooted_path})", self._report, self._roots, folder_of(found_path)
+        )
         file_reader._file_root = True
         file_reader._found_path = found_path
         return file_reader
 
-    def _load_config_file(self, written_path, data_dir, key_path, allow_empty=False):
+    def _found(self, rooted_path, key_path):
+        """Absolute path of `rooted_path` (roots replaced), which must be an existing file."""
+        found_path = os.path.abspath(os.path.join(self._folder, rooted_path))
+        if os.path.isdir(found_path):
+            self._record(key_path, f"a folder, not a file: {found_path}")
+            return FAILED
+        if not os.path.exists(found_path):
+            self._record(key_path, f"not found: {found_path}")
+            return FAILED
+        return found_path
+
+    def _rooted(self, text, key_path):
+        """`text` with its `${...}` roots replaced; FAILED, recording a problem at `key_path`,
+        for an unknown or unset root, and recording nothing for a failed one."""
         try:
-            found_path = pr.find_config_file(written_path, data_dir)
-        except pr.ConfigFileNotFoundError as error:
+            replaced = self._roots.replace(text)
+        except RootError as error:
             self._record(key_path, str(error))
             return FAILED
+        return FAILED if replaced is FAILED_ROOT else replaced
+
+    def _resolved(self, text, key_path):
+        """`text` rooted, then, when relative, joined to this reader's folder: an absolute path."""
+        rooted = self._rooted(text, key_path)
+        if rooted is FAILED:
+            return FAILED
+        return os.path.abspath(os.path.join(self._folder, rooted))
+
+    def _load_config_file(self, found_path, key_path, allow_empty=False):
         try:
             config = load_yaml(found_path)
         except yaml.YAMLError as error:
@@ -418,17 +455,17 @@ class ConfigReader:
             self._record(key_path, unreadable_file_message(found_path, error))
             return FAILED
         if config is None and allow_empty:
-            return found_path, {}
+            return {}
         if config is None:
             self._record(key_path, f"{found_path} is empty")
             return FAILED
         if not isinstance(config, dict):
             self._record(key_path, f"{found_path} must hold a mapping; got {_shown(config)}")
             return FAILED
-        return found_path, config
+        return config
 
     def root_reader(self, key_path: str, value, give=None) -> "ConfigReader":
-        """Reader at absolute `key_path` over `value`, same report and data dir.
+        """Reader at absolute `key_path` over `value`, same report, roots and folder.
 
         Blank or non-mapping `value` is one problem at `key_path`; the reader is then inert."""
         if value is None:
@@ -535,20 +572,43 @@ class ConfigReader:
         return self._read(key, default, give, convert, text_form=True)
 
     def path(self, key, default=_REQUIRED, give=None):
-        """Text with `${...}` roots resolved."""
+        """An absolute path: `${...}` roots replaced, then a relative path joined to the folder
+        of the file it is written in. Empty text is a problem."""
 
         def convert(raw, key_path):
-            text = self._to_text(raw, key_path)
-            return FAILED if text is FAILED else pr.resolve(text)
+            text = self._to_name(raw, key_path, give or "a path")
+            return FAILED if text is FAILED else self._resolved(text, key_path)
 
-        return self._read(key, default, give, convert, text_form=True)
+        return self._read(key, default, give, convert, convert_default=True, text_form=True)
 
-    def data_dir(self, default):
-        """The `data_dir` path, `default` when absent; empty text is a problem."""
-        data_dir = self.path("data_dir", default=default)
-        if data_dir == "":
-            self.problem("must not be empty; give a path, or remove the key to use the default", at="data_dir")
+    def unchecked_path(self, key, default: str) -> str:
+        """`path` at `key`, recording nothing: `default`, read the same way, when the value
+        is not text or uses an unknown, unset or failed root."""
+        for text in (self.value(key), default):
+            if not isinstance(text, str) or not text:
+                continue
+            try:
+                rooted = self._roots.replace(text)
+            except RootError:
+                continue
+            if rooted is not FAILED_ROOT:
+                return os.path.abspath(os.path.join(self._folder, rooted))
+        return self._folder
+
+    def data_dir(self, give=None, folder=None):
+        """The folder data files are relative to: `data_dir` read as `path`; absent, `folder=`
+        when given, else this reader's folder. Empty text is a problem."""
+        if self.failed:
             return FAILED
+        if "data_dir" in self._value and self._value["data_dir"] == "":
+            self.problem(
+                f"must not be empty; give {give or 'a path'}, or remove the key to use the default",
+                at="data_dir",
+            )
+            return FAILED
+        data_dir = self.path("data_dir", default=None, give=give)
+        if data_dir is None:
+            return self._folder if folder is None else folder
         return data_dir
 
     def data_file(self, key, data_dir, default=_REQUIRED, give=None):
@@ -557,20 +617,16 @@ class ConfigReader:
         the shape only. A default is found and checked as if written."""
         if data_dir is FAILED:
             return self._data_files(key, None, default, give)
-        return self._data_files(
-            key, lambda spec, key_path: pr.data_file_paths(spec, data_dir, key_path), default, give
-        )
 
-    def step_data_file(self, key, find, default=_REQUIRED, give=None):
-        """Paths of the data file(s) `key` names, each found by `find(path)`: one path or a
-        list, each must be a file; whole numbers read as text."""
-
-        def find_each(spec, key_path):
-            paths = [find(path) for path in pr.as_path_list(spec, key_path)]
+        def find_all(spec, key_path):
+            rooted = [self._rooted(path, key_path) for path in pr.as_path_list(spec, key_path)]
+            if any(path is FAILED for path in rooted):
+                return FAILED
+            paths = [os.path.abspath(os.path.join(data_dir, path)) for path in rooted]
             pr.check_data_files(paths)
             return paths
 
-        return self._data_files(key, find_each, default, give)
+        return self._data_files(key, find_all, default, give)
 
     def _data_files(self, key, find_all, default, give):
         """The shared data-file read: shape checked, then `find_all(spec, key_path)` finds and
@@ -591,6 +647,8 @@ class ConfigReader:
                 paths = find_all(raw, key_path)
             except pr.DataFileNotFoundError as error:
                 self._record(key_path, str(error))
+                return FAILED
+            if paths is FAILED:
                 return FAILED
             repeated = _repeated_files(paths)
             if repeated:
