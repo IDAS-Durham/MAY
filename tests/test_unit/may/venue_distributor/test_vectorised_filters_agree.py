@@ -183,3 +183,23 @@ def test_text_values_select_the_same_people_on_both_paths(make_distributor, filt
 
     assert [person.id for person in vectorised] == expected_ids
     assert [person.id for person in scalar] == expected_ids
+
+
+def test_a_present_filter_on_a_path_also_read_numerically_keeps_non_numeric_text():
+    # Arrays are built from every filter (global and priority group), so a `present` filter can
+    # meet a path another filter reads with `min`. Text such as "unknown" is still a value.
+    present = {"attribute": "properties.score", "present": True}
+    at_least_zero = {"attribute": "properties.score", "min": 0}
+    distributor = _venue_over_text([present, at_least_zero])
+    distributor._build_population_arrays(TEXT_POPULATION, distributor.global_filters)
+    present_only = tuple(rule for rule in distributor.global_filters if rule["type"] == "present")
+    assert distributor._can_vectorize_filters(present_only)
+
+    indices = distributor.population_arrays["indices"]
+    vectorised = distributor.population_arrays["people"][
+        distributor._apply_filters_vectorized(indices, present_only)
+    ]
+    scalar = [person for person in TEXT_POPULATION if person_matches_filters(person, present_only)]
+
+    assert [person.id for person in vectorised] == [1, 2, 3, 4, 7, 8, 9, 12]
+    assert [person.id for person in scalar] == [1, 2, 3, 4, 7, 8, 9, 12]

@@ -72,6 +72,7 @@ class BaseDistributor:
         self.population_arrays = {}
         self.person_id_to_index = {}
         self.attribute_mappings = {}  # attr_name -> {value: int_index}
+        self.presence_masks = {}  # numerical attr_name -> bool array, True where a value is present
 
     @classmethod
     def parse(cls, reader, context):
@@ -279,9 +280,10 @@ class BaseDistributor:
         """Read each filter path once per person into a NumPy array for vectorised filtering.
 
         Paths resolve as `person_matches_filters` resolves them. A numerical path is a float
-        array, NaN for no value or a value that is not a number (`numeric_filter_value`); a categorical path holds codes, 0 for no value. A path read
-        only by `present` filters is categorical; `present` filters fit whichever array the path
-        has. A path read both numerically and categorically gets no array, so its filters take
+        array, NaN for no value or a value that is not a number (`numeric_filter_value`), with a
+        presence mask so `present` filters still keep non-numeric text; a categorical path holds
+        codes, 0 for no value. A path read only by `present` filters is categorical; `present`
+        filters fit whichever array the path has. A path read both numerically and categorically gets no array, so its filters take
         the scalar path."""
         self.population_arrays = {
             "indices": np.arange(len(people), dtype=np.int32),
@@ -289,6 +291,7 @@ class BaseDistributor:
         }
         self.person_id_to_index = {person.id: index for index, person in enumerate(people)}
         self.attribute_mappings = {}
+        self.presence_masks = {}
 
         types_by_path = {}
         for filter_rule in filters:
@@ -301,7 +304,12 @@ class BaseDistributor:
             getter = _compile_attribute(path)
             values = [getter(person) for person in people]
             if rule_types == {"numerical"}:
-                numbers = [None if is_missing_value(value) else numeric_filter_value(value) for value in values]
+                missing = [is_missing_value(value) for value in values]
+                self.presence_masks[path] = ~np.array(missing, dtype=bool)
+                numbers = [
+                    None if is_value_missing else numeric_filter_value(value)
+                    for value, is_value_missing in zip(values, missing)
+                ]
                 self.population_arrays[path] = np.array(
                     [np.nan if number is None else number for number in numbers], dtype=float
                 )
@@ -348,8 +356,8 @@ class BaseDistributor:
                 if rule["max"] is not None:
                     mask &= current_values <= rule["max"]
             elif rule["attribute"] not in self.attribute_mappings:
-                # A `present` filter on a numerical array.
-                mask &= ~np.isnan(current_values)
+                # A `present` filter on a numerical array: text that is not a number is still a value.
+                mask &= self.presence_masks[rule["attribute"]][indices]
             else:
                 mask &= current_values != 0
                 if rule["type"] == "present":
