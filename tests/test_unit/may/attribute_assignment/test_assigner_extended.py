@@ -611,7 +611,7 @@ class TestAssignAll:
         vm = MinimalVenueManager([venue])
 
         # Finds no people
-        stats = assigner.assign_all(vm)
+        stats = assigner.assign_all(vm, [])
         assert stats['total_people'] == 0
 
     def test_routes_to_residence_assignment(self):
@@ -626,7 +626,7 @@ class TestAssignAll:
         venue = MinimalVenue(venue_type="household", members=[])
         vm = MinimalVenueManager([venue])
 
-        stats = assigner.assign_all(vm)
+        stats = assigner.assign_all(vm, [])
         assert stats is not None
 
     def test_routes_person_by_residence_to_residences(self):
@@ -641,7 +641,7 @@ class TestAssignAll:
         venue = MinimalVenue(venue_type="household", members=[])
         vm = MinimalVenueManager([venue])
 
-        stats = assigner.assign_all(vm)
+        stats = assigner.assign_all(vm, [])
         assert stats is not None
 
     def test_unknown_assignment_level_raises(self):
@@ -655,7 +655,34 @@ class TestAssignAll:
 
         vm = MinimalVenueManager([])
         with pytest.raises(ValueError, match="Unknown assignment_level"):
-            assigner.assign_all(vm)
+            assigner.assign_all(vm, [])
+
+    def test_person_level_sees_each_person_once(self, geo_unit):
+        """
+        A person in several venues (household, school, classroom) is one
+        person: person-level assignment takes its people from the population,
+        not from the members of every venue.
+        """
+        config = MinimalConfig(attribute_name="test_attr", assignment_level="person")
+        rule = AssignmentRule(role="all", priority=0, description="",
+                              assignment={"strategy": "constant", "value": "X"})
+        config.get_person_assignment_rule = lambda: rule
+        assigner = AttributeAssigner(config, SimpleDataManager())
+
+        pupil = MinimalPerson(age=10, category="Kids", geographical_unit=geo_unit)
+        adult = MinimalPerson(age=40, category="Adults", geographical_unit=geo_unit)
+        household = MinimalVenue(venue_type="household", members=[pupil, adult])
+        school = MinimalVenue(venue_type="school", members=[pupil])
+        classroom = MinimalVenue(venue_type="classroom", members=[pupil])
+        vm = MinimalVenueManager([household, school, classroom])
+
+        stats = assigner.assign_all(vm, [pupil, adult])
+
+        assert stats['total_people'] == 2
+        assert stats['assigned_people'] == 2
+        assert stats['attribute_distribution'] == {"X": 2}
+        assert pupil.properties["test_attr"] == "X"
+        assert adult.properties["test_attr"] == "X"
 
     def test_unassigned_person_fails_loud(self, geo_unit):
         """A full run that leaves anyone unassigned aborts."""
@@ -668,7 +695,7 @@ class TestAssignAll:
         vm = MinimalVenueManager([MinimalVenue(venue_type="household", members=[person])])
 
         with pytest.raises(AttributeAssignmentError, match="unassigned"):
-            assigner.assign_all(vm)
+            assigner.assign_all(vm, [person])
 
 
 # _assign_all_residences() — Stats accounting Tests
@@ -715,7 +742,7 @@ class TestAssignAllResidencesStats:
                           geographical_unit=geo_unit)
 
         vm = MinimalVenueManager([bad_hh, good_hh, ch])
-        assigner._assign_all_residences(vm)
+        assigner._assign_all_residences(vm, [lost_person, ok_person, ch_person])
 
         assert "ethnicity" not in lost_person.properties
         assert ok_person.properties["ethnicity"] == "W"
@@ -747,9 +774,36 @@ class TestAssignAllResidencesStats:
         hh.properties["_cached_actual_pattern"] = "0 0 1 0"
 
         vm = MinimalVenueManager([hh])
-        assigner._assign_all_residences(vm)
+        assigner._assign_all_residences(vm, [person])
 
         # total_people should be 1
+        assert assigner.stats['total_people'] == 1
+
+    def test_total_people_counts_population_not_memberships(self, geo_unit):
+        """
+        total_people is the population size, even when people also belong to
+        non-residence venues (a worker in a household and an office).
+        """
+        config = _build_family_config(SimpleGeoSource(fallback={"W": 1.0}))
+        config.household_structures["Independents"] = HouseholdStructure(
+            name="Independents", description="",
+            matching_rules=[MatchingRule(actual_patterns=[">=0 >=0 >=0 >=0"])],
+        )
+        dm = SimpleDataManager(sources={
+            "geo_distribution": SimpleGeoSource(fallback={"W": 1.0}),
+            "pair_probabilities": SimpleGeoSource(),
+        })
+        assigner = AttributeAssigner(config, dm)
+
+        worker = MinimalPerson(age=30, category="Adults", geographical_unit=geo_unit)
+        hh = MinimalVenue(venue_type="household", members=[worker],
+                          geographical_unit=geo_unit)
+        hh.properties["_cached_actual_pattern"] = "0 0 1 0"
+        office = MinimalVenue(venue_type="office", members=[worker],
+                              geographical_unit=geo_unit)
+
+        assigner._assign_all_residences(MinimalVenueManager([hh, office]), [worker])
+
         assert assigner.stats['total_people'] == 1
 
     def test_households_separated_from_other_venues(self, geo_unit):
@@ -778,7 +832,7 @@ class TestAssignAllResidencesStats:
                           geographical_unit=geo_unit)
 
         vm = MinimalVenueManager([hh, ch])
-        assigner._assign_all_residences(vm)
+        assigner._assign_all_residences(vm, [hh_person, ch_person])
 
         # Household person gets geo distribution
         assert hh_person.properties["ethnicity"] == "W"

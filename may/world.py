@@ -225,6 +225,7 @@ class World:
         # Run attribute assignment
         stats = assign_attributes(
             venue_manager=self.venues,
+            people=self.population.get_all_people(),
             config=attribute_config,
             geo_units=geo_units,
             geo_units_by_level=geo_units_by_level,
