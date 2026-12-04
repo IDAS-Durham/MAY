@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import cProfile
+import gc
 import os
 import logging
 import sys
@@ -252,17 +253,29 @@ if __name__ == "__main__":
         os.environ['PYTHONHASHSEED'] = '0'
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
-    cli_args = parse_args()
+    # At exit, CPython's cyclic GC walks and frees every object in the world
+    # before the process ends. People, subsets, venues and geography form one
+    # large reference cycle, so nothing is freed earlier, and for a full GB
+    # world (~1.2 billion objects) this took 66 minutes. gc.freeze() moves
+    # every live object out of the GC's reach, so the kernel reclaims the
+    # memory instead. atexit handlers, log flushing and the exit status are
+    # unchanged. It runs on every exit path, sys.exit(1) included. It stays
+    # here, not in main(): main() is imported by tests, and a frozen world
+    # would never be freed.
+    try:
+        cli_args = parse_args()
 
-    profiler = None
-    if cli_args.profile:
-        profiler = cProfile.Profile()
-        profiler.enable()
+        profiler = None
+        if cli_args.profile:
+            profiler = cProfile.Profile()
+            profiler.enable()
 
-    world = main(cli_args)
+        world = main(cli_args)
 
-    if profiler is not None:
-        profiler.disable()
-        recorder = bp.active()
-        if recorder is not None:
-            profiler.dump_stats(recorder.stats_path)
+        if profiler is not None:
+            profiler.disable()
+            recorder = bp.active()
+            if recorder is not None:
+                profiler.dump_stats(recorder.stats_path)
+    finally:
+        gc.freeze()
