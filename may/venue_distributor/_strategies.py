@@ -15,11 +15,11 @@ class _AllocationMixin:
         allow_overflow: bool = False,
         group_search_limits=None,
         allocation=None,
-    ) -> int:
+    ) -> List:
         """Allocate a specific group of people with geo-unit level caching and attribute batching.
 
-        `allocation` defaults to the distributor's own."""
-        allocated_count = 0
+        `allocation` defaults to the distributor's own. Returns the people placed, in order."""
+        placed = []
         total_people = len(people)
         people_processed = 0
         progress_interval = max(1, total_people // 10)
@@ -73,7 +73,7 @@ class _AllocationMixin:
             ):
                 people_processed += len(geo_people)
                 self._log_progress(
-                    people_processed, total_people, progress_interval, allocated_count
+                    people_processed, total_people, progress_interval, len(placed)
                 )
                 continue
 
@@ -115,14 +115,14 @@ class _AllocationMixin:
                                 activity_type=self.owner.activity_type,
                             )
                             self.owner._increment_venue_count(venue)
-                            allocated_count += 1
+                            placed.append(person)
 
                         people_processed += 1
                         self._log_progress(
                             people_processed,
                             total_people,
                             progress_interval,
-                            allocated_count,
+                            len(placed),
                         )
                 else:
                     people_processed += len(people_group)
@@ -130,10 +130,10 @@ class _AllocationMixin:
                         people_processed,
                         total_people,
                         progress_interval,
-                        allocated_count,
+                        len(placed),
                     )
 
-        return allocated_count
+        return placed
 
     def allocate_by_geo_unit(self, people: List, venues: List) -> List:
         """Batch allocation by geo_unit for performance."""

@@ -413,7 +413,7 @@ def test_an_overflowing_priority_group_has_full_venues_as_candidates(monkeypatch
     def allocate_group(people, venues, allocation=None, **_):
         candidates_during_group.extend(distributor._filter_venues_by_capacity(venues, allocation))
         settings_during_group.append(distributor.config)
-        return 0
+        return []
 
     monkeypatch.setattr(distributor.allocation, "allocate_group", allocate_group)
 

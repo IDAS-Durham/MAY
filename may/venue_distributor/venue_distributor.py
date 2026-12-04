@@ -621,6 +621,7 @@ class VenueDistributor(BaseDistributor):
         remaining_people = list(eligible_people)
         unallocated_priority_people = []
         all_priority_people = []
+        placed_ids = set()
 
         # Sort groups by priority
         groups_sorted = sorted(groups, key=lambda group: group["priority"])
@@ -696,7 +697,7 @@ class VenueDistributor(BaseDistributor):
 
             logger.info(f"Group '{group_name}': {len(group_people)} selected")
 
-            allocated_count = self.allocation.allocate_group(
+            placed = self.allocation.allocate_group(
                 group_people,
                 venues,
                 allow_overflow=allow_overflow,
@@ -704,14 +705,24 @@ class VenueDistributor(BaseDistributor):
                 allocation=overflowing(self.config["allocation"]) if allow_overflow else None,
             )
 
-            # Tracking
-            for p in group_people:
-                if self.activity_map_key not in p.activity_map:
-                    unallocated_priority_people.append(p)
-
-            self.allocated_this_run += allocated_count
+            self.allocated_this_run += len(placed)
             all_priority_people.extend(group_people)
 
+            # Groups' filters may overlap (university: 18-22 from one household pattern, then
+            # any 18-22). Someone this group placed is not offered to later groups, or they
+            # would be placed again, a member of two venues. Someone it selected but could not
+            # place, or who lost its draw, stays eligible for the groups after it.
+            placed_ids.update(p.id for p in placed)
+            remaining_people = [p for p in remaining_people if p.id not in placed_ids]
+
+        # Selected by some group but placed by none: handed to the fallbacks, once each.
+        seen = set()
+        for p in all_priority_people:
+            if p.id not in placed_ids and p.id not in seen:
+                seen.add(p.id)
+                unallocated_priority_people.append(p)
+
+        # Normal allocation is for people no group selected.
         priority_ids = {p.id for p in all_priority_people}
         remaining_people = [p for p in remaining_people if p.id not in priority_ids]
 
