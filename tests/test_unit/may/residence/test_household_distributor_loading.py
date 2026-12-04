@@ -21,6 +21,7 @@ from may.geography import Geography, GeographicalUnit
 from may.geography.venue_manager import VenueManager
 from may.population.population import PopulationManager
 from may.residence.household_distributor import HouseholdDistributor, HouseholdError
+from tests.test_unit.may.residence.household_checks import build_household_distributor
 
 
 # Fixtures
@@ -40,16 +41,24 @@ def _make_geo(sgus):
 
 def _make_distributor(geo, data_dir):
     """Build a HouseholdDistributor pointing at a tmp data_dir, using the
-    real micro_world household categories config."""
+    real micro_world household categories config. Preflight needs
+    households.csv to exist, so a stub is written when the test has none yet."""
+    households_path = os.path.join(data_dir, "households.csv")
+    if not os.path.exists(households_path):
+        with open(households_path, "w") as stub:
+            stub.write("geo_unit\n")
     pm = PopulationManager(geography=geo, data_dir='/tmp')
     vm = VenueManager(geo, filter_by_geography=False)
     config_src = "tests/test_data/micro_world/households/test_households_config.yaml"
-    return HouseholdDistributor(
+    return build_household_distributor(
+        {
+            "data_dir": data_dir,
+            "config_file": config_src,
+            "data_file": "households.csv",
+        },
         geography=geo,
         population=pm,
         venue_manager=vm,
-        data_dir=data_dir,
-        config_file=config_src,
     )
 
 

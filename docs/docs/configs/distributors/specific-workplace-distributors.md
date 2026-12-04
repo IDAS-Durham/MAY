@@ -35,16 +35,13 @@ eligibility:
   require_unassigned: true
   global_filters:
     - attribute: "age"
-      type: "numerical"
       min: 18
       max: 64
     - attribute: "properties.workplace_sgu"
-      type: "categorical"
+      present: true
     - attribute: "properties.work_sector"
-      type: "categorical"
       values: ["Q"]           # "Q" for health; "P" for education
     - attribute: "residence.type"
-      type: "categorical"
       values: ["household"]
   attributes:
     - name: "properties.work_sector"
@@ -54,7 +51,7 @@ eligibility:
       case_sensitive: false
 ```
 
-`require_unassigned: true` ensures workers already placed (e.g. by the hospital distributor before the care home distributor) are skipped. The `properties.workplace_sgu` filter requires that a workplace geography unit has already been assigned to the agent — agents without this attribute are excluded. `residence.type: ["household"]` excludes agents living in communal residences from workplace allocation.
+`require_unassigned: true` ensures workers already placed (e.g. by the hospital distributor before the care home distributor) are skipped. The `properties.workplace_sgu` filter (`present: true`) requires that a workplace geography unit has already been assigned to the agent — agents without this attribute are excluded. `residence.type: ["household"]` excludes agents living in communal residences from workplace allocation.
 
 The `attributes` block re-checks `work_sector` against the venue's own data as a second-pass constraint; in practice the `global_filters` already enforce sector exclusivity.
 

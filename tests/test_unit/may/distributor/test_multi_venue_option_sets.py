@@ -16,11 +16,13 @@ import numpy as np
 import pytest
 
 from may.venue_distributor.multi_venue_distributor import MultiVenueDistributor
+from tests.test_unit.may.venue_distributor.distributor_checks import build_distributor
 
 
 def _sampler():
     """A distributor built only far enough to reach _sample_option_sets."""
-    return MultiVenueDistributor(config_dict={
+    return build_distributor({
+        "distributor_type": "multi_venue",
         "activity_map_key": "leisure",
         "venue_types": ["cafe"],
         "venue_selection": {"consider_by": "geo_unit", "venue_geo_level": "SGU"},
@@ -90,8 +92,9 @@ class TestOptionSetDraw:
 class TestConfigSurface:
 
     def test_geo_unit_pool_requires_a_strategy(self):
-        with pytest.raises(ValueError, match="requires"):
-            MultiVenueDistributor(config_dict={
+        with pytest.raises(ValueError, match="needs a strategy"):
+            build_distributor({
+                "distributor_type": "multi_venue",
                 "activity_map_key": "leisure",
                 "venue_types": ["cafe"],
                 "venue_selection": {"consider_by": "geo_unit"},
@@ -100,7 +103,8 @@ class TestConfigSurface:
     def test_strategy_without_geo_unit_pool_is_refused(self):
         """A strategy the count path would ignore is an error, not a no-op."""
         with pytest.raises(ValueError, match="applies only when"):
-            MultiVenueDistributor(config_dict={
+            build_distributor({
+                "distributor_type": "multi_venue",
                 "activity_map_key": "leisure",
                 "venue_types": ["cafe"],
                 "venue_selection": {"consider_by": "count"},
@@ -109,7 +113,8 @@ class TestConfigSurface:
 
     def test_unknown_consider_by_is_refused(self):
         with pytest.raises(ValueError, match="consider_by"):
-            MultiVenueDistributor(config_dict={
+            build_distributor({
+                "distributor_type": "multi_venue",
                 "activity_map_key": "leisure",
                 "venue_types": ["cafe"],
                 "venue_selection": {"consider_by": "nearest_ish"},
@@ -117,7 +122,8 @@ class TestConfigSurface:
 
     def test_count_remains_the_default(self):
         """Scenarios that never named consider_by keep the behaviour they had."""
-        d = MultiVenueDistributor(config_dict={
+        d = build_distributor({
+            "distributor_type": "multi_venue",
             "activity_map_key": "leisure",
             "venue_types": ["cafe"],
         })

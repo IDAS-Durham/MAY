@@ -20,12 +20,15 @@ import numpy as np
 import numba as nb
 from pathlib import Path
 
-from may.config_loader import setup_geography
-from may.geography import VenueManager
+from may.geography import Geography, VenueManager
+from may.preflight.context import ConfigContext
 from may.population import PopulationManager
+from may.residence.allocation_strategy import AllocationStrategy
+from may.serialization import SerialisationConfig
 from may.world import World, setup_households
 
 import pytest
+from tests.test_unit.may.config_contexts import geography_context
 pytestmark = pytest.mark.skip(reason="CommandLine script, not a Pytest suite")
 
 # Set up logging
@@ -72,19 +75,13 @@ def create_world(config_path):
         config = yaml.safe_load(f)
 
     # Setup geography
-    geo, _ = setup_geography(config=config)
-    geo.load_from_csv()
+    geo = Geography.from_config(config.get("geography", {}), ConfigContext())
     logger.info(f"Geography loaded: {len(geo.get_all_units())} units")
 
     # Load venues
     logger.info("Loading venues...")
-    venue_config = config.get("venues", {})
-    venues = VenueManager(
-        geography=geo,
-        data_dir=venue_config.get("data_dir", "data/venues")
-    )
-    yaml_config_file = venue_config.get("config_file", "venues_config.yaml")
-    venues.load_from_yaml_config(yaml_config_file)
+    venue_config = config.get("venues") or {}
+    venues = VenueManager.from_config(venue_config, geography_context(levels=geo.levels), geography=geo)
     logger.info(f"Venues loaded: {sum(len(d) for d in venues.venues_by_type_and_id.values())} venues")
 
     # Load population
@@ -104,8 +101,17 @@ def create_world(config_path):
     population.generate_population()
     logger.info(f"Population generated: {len(population.people):,} people")
 
-    # Setup and distribute households
-    household_distributor = setup_households(geo, population, venues, config)
+    # Setup and distribute households with the timeline's residence step file
+    residence_step = next(
+        step for step in config["timeline"]["steps"] if step.get("type") == "residence_allocation"
+    )
+    residence_context = geography_context(levels=geo.levels, world_config=config)
+    parsed_residence, report = AllocationStrategy.preflight(
+        residence_step["config"], residence_context, key_path="residence_allocation.config"
+    )
+    if parsed_residence is None:
+        raise SystemExit(report.format())
+    household_distributor = setup_households(geo, population, venues, parsed_residence)
 
     # Create World object
     logger.info("Creating World object...")
@@ -144,7 +150,10 @@ def test_serialization_roundtrip(world, output_file="test_world_roundtrip.h5"):
     logger.info("")
     logger.info("Step 1: Exporting World to HDF5...")
     try:
-        world.export_to_hdf5(output_file, config_file="configs/2021/serialization_config.yaml")
+        world.export_to_hdf5(
+            output_file,
+            SerialisationConfig.from_file("configs/2021/serialization_config.yaml"),
+        )
         file_size_mb = os.path.getsize(output_file) / (1024 * 1024)
         logger.info(f"✓ Successfully saved to {output_file} ({file_size_mb:.2f} MB)")
     except Exception as e:

@@ -53,8 +53,7 @@ The distributor iterates care homes, reads the `resident_subset` to count how ma
 visitor_eligibility:
   global_filters:
     - attribute: "residence.type"
-      value: "household"
-      type: "categorical"
+      values: ["household"]
     - attribute: "residence.properties.original_pattern"
       values:
         - ">=2 >=0 2 0"
@@ -62,7 +61,6 @@ visitor_eligibility:
         - "0 0 2 0"
         - "0 0 0 2"
         # ... (full list in config)
-      type: "categorical"
 ```
 
 Filters which households are eligible to be linked as visitors. `residence.type: "household"` excludes communal residence types. `residence.properties.original_pattern` restricts linking to household compositions that are likely to include family members of care home residents — families with children, households with young adults, and adult-only households. The pattern strings follow the household composition encoding defined in `allocation_strategy.yaml`.

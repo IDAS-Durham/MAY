@@ -2,6 +2,7 @@ import pytest
 from may.geography import Geography
 from may.geography.venue_manager import VenueManager
 from may.geography.venue import Venue
+from tests.test_unit.may.config_contexts import geography_context
 
 @pytest.fixture
 def loaded_geography():
@@ -30,8 +31,11 @@ def test_venue_manager_load_from_yaml(loaded_geography):
     - Mapping SGU vs MGU correctly
     - is_residence mapping
     """
-    vm = VenueManager(geography=loaded_geography, data_dir="tests/test_data/micro_world/venues")
-    vm.load_from_yaml_config("test_venues_config.yaml")
+    vm = VenueManager.from_config(
+        {"data_dir": "tests/test_data/micro_world/venues", "config_file": "tests/test_data/micro_world/venues/test_venues_config.yaml"},
+        geography_context(levels=loaded_geography.levels),
+        geography=loaded_geography,
+    )
 
     # Check households
     households = vm.get_venues_by_type("household")

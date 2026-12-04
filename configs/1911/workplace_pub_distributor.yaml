@@ -16,7 +16,6 @@ venue_selection:
 eligibility:
   global_filters:
     - attribute: "Occode"
-      type: "categorical"
       values: [20]
 
 allocation:

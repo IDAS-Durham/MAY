@@ -8,6 +8,8 @@ from may.residence.household_distributor import HouseholdDistributor
 from may.attribute_assignment.assigner import assign_attributes, AttributeAssigner, AttributeAssignmentError
 from may.attribute_assignment.assignment_config import AttributeAssignmentConfig
 from may.attribute_assignment.data_sources import DataSourceManager
+from tests.test_unit.may.config_contexts import geography_context
+from tests.test_unit.may.residence.household_checks import build_household_distributor, parsed_strategy
 
 @pytest.fixture
 def test_dir():
@@ -21,8 +23,11 @@ def geography(test_dir):
 
 @pytest.fixture
 def venue_manager(geography, test_dir):
-    vm = VenueManager(geography, data_dir=os.path.join(test_dir, "venues"))
-    vm.load_from_yaml_config("test_venues_config.yaml")
+    vm = VenueManager.from_config(
+        {"data_dir": os.path.join(test_dir, "venues"), "config_file": os.path.join(test_dir, "venues", "test_venues_config.yaml")},
+        geography_context(levels=geography.levels),
+        geography=geography,
+    )
     return vm
 
 @pytest.fixture
@@ -33,19 +38,22 @@ def population_manager(geography, test_dir):
 
 @pytest.fixture
 def household_distributor(geography, population_manager, venue_manager, test_dir):
-    distributor = HouseholdDistributor(
+    distributor = build_household_distributor(
+        {
+            "data_dir": os.path.join(test_dir, "households"),
+            "config_file": os.path.join(test_dir, "households", "test_households_config.yaml"),
+            "data_file": "households.csv",
+        },
         geography=geography,
         population=population_manager,
         venue_manager=venue_manager,
-        data_dir=os.path.join(test_dir, "households"),
-        config_file="test_households_config.yaml"
     )
     distributor.load_household_data("households.csv")
     
     # Needs to process people pools and run allocation so subsets attach to venues
     # Let's execute the raw pattern mapping locally to build the subsets for Attribute assigner to find
     from may.residence.allocation_strategy import execute_allocation_strategy
-    execute_allocation_strategy(population_manager, venue_manager, distributor, os.path.join(test_dir, "households", "test_allocation_strategy.yaml"))
+    execute_allocation_strategy(population_manager, venue_manager, distributor, parsed_strategy(os.path.join(test_dir, "households", "test_allocation_strategy.yaml")))
     return distributor
 
 @pytest.fixture
@@ -56,6 +64,11 @@ def fully_formed_world(geography, population_manager, venue_manager, household_d
         venues=venue_manager, 
         household_distributor=household_distributor
     )
+
+def built_config(config_path):
+    """The attribute config built as the timeline builds it, geography unknown."""
+    return AttributeAssignmentConfig.from_config(config_path, geography_context(levels=None), key_path="attribute")
+
 
 def test_timeline_routing_and_geo_preload(fully_formed_world, test_dir, caplog):
     """
@@ -73,7 +86,7 @@ def test_timeline_routing_and_geo_preload(fully_formed_world, test_dir, caplog):
     # half-assigned attribute. The wrapper still routes by assignment_level and
     # preloads geo_units before the guard fires.
     with pytest.raises(AttributeAssignmentError, match="unassigned"):
-        fully_formed_world.assign_attributes(config_path)
+        fully_formed_world.assign_attributes(built_config(config_path))
 
     # Routing reached the assigner: the classifiable people DID get assigned
     # before the end-of-run guard aborted (proves execution, not just the raise).
@@ -85,7 +98,7 @@ def test_person_assignment_filters(fully_formed_world, test_dir):
     Test `_passes_filters` correctly blocking assignments based on defined `min/max` bounds in yaml.
     """
     config_path = os.path.join(test_dir, "attributes", "test_attribute_config.yaml")
-    config = AttributeAssignmentConfig.from_yaml(config_path)
+    config = built_config(config_path)
     data_manager = DataSourceManager(config)
     assigner = AttributeAssigner(config, data_manager)
     
@@ -107,7 +120,7 @@ def test_person_by_residence_dependencies(fully_formed_world, test_dir):
     Test Topological Graph Sorting: Roles with inherited dependencies correctly resolve backwards when sorted.
     """
     config_path = os.path.join(test_dir, "attributes", "test_attribute_config.yaml")
-    config = AttributeAssignmentConfig.from_yaml(config_path)
+    config = built_config(config_path)
     data_manager = DataSourceManager(config)
     assigner = AttributeAssigner(config, data_manager)
     
@@ -134,7 +147,7 @@ def test_person_by_residence_flat_assignment(fully_formed_world, test_dir):
     Test 'other residences' logic assigns blanket strategies rather than building structural dependency trees.
     """
     config_path = os.path.join(test_dir, "attributes", "test_attribute_config.yaml")
-    config = AttributeAssignmentConfig.from_yaml(config_path)
+    config = built_config(config_path)
     data_manager = DataSourceManager(config)
     assigner = AttributeAssigner(config, data_manager)
     

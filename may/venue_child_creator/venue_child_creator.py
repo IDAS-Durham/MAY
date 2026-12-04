@@ -14,14 +14,68 @@ import logging
 import math
 from collections import defaultdict
 
+from may.preflight.config_reader import FAILED
+from may.preflight.config_stage import ConfigError, ConfigStage
 from may.utils.attribute_access import get_attribute
-from may.utils import path_resolver as pr
-from may.utils.yaml_loader import load_yaml
 
 logger = logging.getLogger("venue_child_creator")
 
+DISTRIBUTION_STRATEGIES = ("even", "fill")
+MEMBER_FILTER_TYPES = ("numerical", "categorical")
+REQUIRED_KEYS = ("parent_venue_type", "child_venue_type")
+# Constructor keyword -> default when the YAML leaves the key out, for keys read as
+# written (no checks). The constructor turns `None` into a fresh empty container.
+UNCHECKED_KEYS = {
+    "group_by_attribute": None,
+    "child_properties": None,
+    "balance_by": None,
+    "attribute_mapping": None,
+    "activity_map_key": None,
+    "subset_key": None,
+    "replace_parent_activity": True,
+    "remove_from_parent": False,
+    "exclude_subset_keys": None,
+    "include_subset_keys": None,
+}
 
-class VenueChildCreator:
+
+class VenueChildCreatorError(Exception):
+    """A child creator cannot be built or run."""
+
+
+class ChildCreatorConfigError(ConfigError, VenueChildCreatorError):
+    """A child creator config cannot be used; the message lists every problem."""
+
+
+def _read_member_filters(reader):
+    """The written `member_filters` list, or None when absent; a bad filter is a problem."""
+    filter_readers = reader.items("member_filters", default=None)
+    if filter_readers is None or filter_readers is FAILED:
+        return filter_readers
+    for filter_reader in filter_readers:
+        filter_reader.name("attribute", give="an attribute name")
+        filter_reader.one_of("type", MEMBER_FILTER_TYPES, default="numerical")
+    return reader.value("member_filters")
+
+
+def _read_settings(reader):
+    """Constructor settings from a child creator file; checked keys may read `FAILED`."""
+    settings = {key: reader.name(key, give="a venue type name") for key in REQUIRED_KEYS}
+    settings["distribution_strategy"] = reader.one_of(
+        "distribution_strategy", DISTRIBUTION_STRATEGIES, default="even"
+    )
+    max_size = reader.whole_number("child_max_size", default=30)
+    if max_size is not FAILED and max_size < 1:
+        reader.problem(f"must be at least 1; got {max_size}", at="child_max_size")
+    settings["child_max_size"] = max_size
+    settings["member_filters"] = _read_member_filters(reader)
+    settings.update({key: reader.value(key, default) for key, default in UNCHECKED_KEYS.items()})
+    if settings["exclude_subset_keys"] is not None and settings["include_subset_keys"] is not None:
+        reader.problem("cannot be set together with exclude_subset_keys", at="include_subset_keys")
+    return settings
+
+
+class VenueChildCreator(ConfigStage):
     """
     Creates child venues dynamically based on parent venue occupancy.
 
@@ -29,7 +83,14 @@ class VenueChildCreator:
     - Groups people by specified attributes (e.g., age)
     - Creates child venues (e.g., classrooms) based on group sizes
     - Redistributes people from parent to child venues
+
+    A timeline step stage: its config is a child creator YAML path; the parsed result
+    is the constructor settings.
     """
+
+    display_name = "Child creator"
+    config_error = ChildCreatorConfigError
+    config_is_file = True
 
     def __init__(
         self,
@@ -107,14 +168,14 @@ class VenueChildCreator:
         self.exclude_subset_keys = exclude_subset_keys
         self.include_subset_keys = include_subset_keys
 
-        if distribution_strategy not in ("even", "fill"):
+        if distribution_strategy not in DISTRIBUTION_STRATEGIES:
             raise ValueError(
                 f"Unknown distribution_strategy '{distribution_strategy}'. "
                 f"Valid values: 'even', 'fill'."
             )
         for f in self.member_filters:
             ftype = f.get("type", "numerical")
-            if ftype not in ("numerical", "categorical"):
+            if ftype not in MEMBER_FILTER_TYPES:
                 raise ValueError(
                     f"Unknown member_filter type '{ftype}' for attribute "
                     f"'{f.get('attribute')}'. Valid types: 'numerical', 'categorical'."
@@ -128,49 +189,14 @@ class VenueChildCreator:
         }
 
     @classmethod
-    def from_yaml(cls, yaml_file):
-        """
-        Load VenueChildCreator configuration from YAML file.
+    def parse(cls, reader, context):
+        """Constructor settings read from the child creator file."""
+        return _read_settings(reader)
 
-        Example YAML:
-        ```yaml
-        parent_venue_type: school
-        child_venue_type: classroom
-        group_by_attribute: age
-        child_max_size: 30
-        child_properties:
-          capacity: 30
-        distribution_strategy: even
-        ```
-
-        Args:
-            yaml_file: Path to YAML configuration file
-
-        Returns:
-            VenueChildCreator instance
-        """
-        yaml_file = pr.resolve(str(yaml_file))
-        logger.info(f"Loading VenueChildCreator config from {yaml_file}")
-
-        config = load_yaml(yaml_file)
-
-        instance = cls(
-            parent_venue_type=config["parent_venue_type"],
-            child_venue_type=config["child_venue_type"],
-            group_by_attribute=config.get("group_by_attribute"),
-            child_max_size=config.get("child_max_size", 30),
-            child_properties=config.get("child_properties", {}),
-            distribution_strategy=config.get("distribution_strategy", "even"),
-            balance_by=config.get("balance_by"),
-            attribute_mapping=config.get("attribute_mapping", {}),
-            activity_map_key=config.get("activity_map_key"),
-            subset_key=config.get("subset_key"),
-            replace_parent_activity=config.get("replace_parent_activity", True),
-            remove_from_parent=config.get("remove_from_parent", False),
-            member_filters=config.get("member_filters", []),
-            exclude_subset_keys=config.get("exclude_subset_keys"),
-            include_subset_keys=config.get("include_subset_keys"),
-        )
+    @classmethod
+    def build(cls, settings, **live):
+        """The child creator from parsed settings."""
+        instance = cls(**settings)
 
         logger.info(
             f"  Parent type: {instance.parent_venue_type} → Child type: {instance.child_venue_type}"

@@ -9,24 +9,59 @@ to venues based on flexible rules including:
 - Special case handling (e.g., boarding school students)
 """
 
-from .base_distributor import BaseDistributor
+from .distributor_settings import parse_fallback, parse_filters
+from .base_distributor import BaseDistributor, check_venue_type, each
 from ._allocation import VenueAllocation
+from ._attribute_check import (
+    filter_paths,
+    numerical_filter_paths,
+    warn_about_attributes_nobody_has,
+    warn_about_non_numeric_values,
+)
+from ._fallbacks import overflowing
+from ._filtering import person_matches_filters
+from ._matching import SELECT_VENUE_STRATEGIES
+from ._special_cases import SPECIAL_CASE_STRATEGIES
 from .probability import (
     GEO_UNIT_LOOKUP_ATTRIBUTE,
     RETIRED_PROBABILITY_KEYS,
     ProbabilityConfigError,
     probability_cache_key,
 )
+from may.preflight.config_reader import FAILED, all_or_failed
 from may.utils import path_resolver as pr
 from may.utils.attribute_access import get_attribute
-from may.utils.stacked_input import as_path_list, load_stacked_csv
+from may.utils.path_resolver import as_path_list
+from may.utils.stacked_input import load_stacked_csv
 
 import logging
 import numpy as np
 from typing import Dict, List, Tuple
-from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# `capacity_proportional` is accepted only with `batch_by: geo_unit`; see `_parse_allocation_choices`.
+ALLOCATION_STRATEGIES = SELECT_VENUE_STRATEGIES
+BATCH_BY = ("geo_unit", "none")
+IF_NO_MATCH = ("error", "warn", "skip")
+MATCH_TYPES = ("exact",)
+
+
+def _parse_match_by(rule):
+    """A special case's `match_by` criteria, absent → none; `FAILED` when any is a problem."""
+    criteria = rule.items("match_by", default=None)
+    if criteria is None:
+        return ()
+    if criteria is FAILED:
+        return FAILED
+    return all_or_failed(tuple(
+        all_or_failed(dict(
+            source=criterion.name("source", give="the person attribute to match, as 'person.<path>'"),
+            target=criterion.name("target", give="the venue attribute to match, as 'venue.<path>'"),
+            match_type=criterion.one_of("match_type", MATCH_TYPES, default="exact"),
+        ))
+        for criterion in criteria
+    ))
 
 
 class VenueDistributor(BaseDistributor):
@@ -42,34 +77,131 @@ class VenueDistributor(BaseDistributor):
     - Batch processing by geo_unit for performance
     """
 
-    def __init__(self, config_file: str = None, config_dict: Dict = None):
+    @classmethod
+    def parse(cls, reader, context):
+        shared_settings = super().parse(reader, context)
+        identity = dict(
+            venue_type=check_venue_type(reader, "venue_type"),
+            activity_map_key=reader.name(
+                "activity_map_key", default="unknown", give="the activity people are registered under"
+            ),
+            subset_key=reader.name("subset_key", default=None, give="the venue subset people join"),
+            activity_type=reader.name("activity_type", default=None, give="the activity type people are nested under"),
+        )
+        allocation_choices = cls._parse_allocation_choices(reader.section("allocation", default={}))
+        fallback = parse_fallback(reader)
+        special_cases = cls._parse_special_cases(reader)
+        priority = reader.section("eligibility", default={}).section("priority_allocation", default={})
+        enabled = priority.value("enabled", False)
+        if enabled is not FAILED and enabled:
+            for group in each(priority.items("groups", default=None)):
+                if isinstance(group.value("probability_config"), dict):
+                    cls._check_probability_config(group.section("probability_config"))
+        if shared_settings is FAILED:
+            return FAILED
+        own_settings = dict(special_cases=special_cases, allocation_choices=allocation_choices, fallback=fallback)
+        return all_or_failed({**shared_settings, **identity, **own_settings})
+
+    @staticmethod
+    def _parse_allocation_choices(allocation):
+        fields = dict(
+            strategy=allocation.one_of(
+                "strategy", (*ALLOCATION_STRATEGIES, "capacity_proportional"), default="random"
+            ),
+            batch_by=allocation.one_of("batch_by", BATCH_BY, default="geo_unit"),
+            deprioritize_flag=allocation.name(
+                "deprioritize_flag", default=None, give="the person property marking people placed last"
+            ),
+            enforce_no_empty_venues=allocation.true_or_false("enforce_no_empty_venues", default=False),
+        )
+        if all_or_failed(fields) is FAILED:
+            return FAILED
+        if fields["strategy"] == "capacity_proportional" and fields["batch_by"] != "geo_unit":
+            allocation.problem(
+                "'capacity_proportional' is implemented only for batched allocation; "
+                "set allocation.batch_by to 'geo_unit'",
+                at="strategy",
+            )
+            return FAILED
+        return fields
+
+    @staticmethod
+    def _check_probability_config(probability):
+        """A file-based probability gate: no retired keys, both settings set, files present (not
+        opened). The files, relative to the step config, are written back found, for the build."""
+        if probability.value("type") != "file":
+            return
+        for retired_key in RETIRED_PROBABILITY_KEYS:
+            if retired_key in probability.keys():
+                probability.problem(
+                    "retired; probability files must cover the loaded geography, remove the key",
+                    at=retired_key,
+                )
+        probability.name("probability_column", give="the CSV column holding the probability")
+        paths = probability.data_file("file_path", probability.folder, give="a CSV path or a list of them")
+        if paths is not FAILED:
+            probability.value()["file_path"] = paths
+
+    @classmethod
+    def _parse_special_cases(cls, reader):
+        """The `special_cases` list, absent → none; `FAILED` when any case is a problem."""
+        cases = reader.items("special_cases", default=None)
+        if cases is None:
+            return ()
+        if cases is FAILED:
+            return FAILED
+        return all_or_failed(tuple(cls._parse_special_case(case) for case in cases))
+
+    @staticmethod
+    def _parse_special_case(case):
+        name = case.name("name", default=None, give="the special case's name")
+        condition = case.section("condition", default={})
+        rule = case.section("allocation_rule", default={})
+        condition_fields = dict(
+            person_residence_type=condition.name(
+                "person_residence_type", default=None, give="the residence type the case applies to"
+            ),
+            filters=parse_filters(condition, "filters"),
+        )
+        rule_fields = dict(
+            strategy=rule.one_of("strategy", SPECIAL_CASE_STRATEGIES, default=None),
+            match_by=_parse_match_by(rule),
+            if_no_match=rule.one_of("if_no_match", IF_NO_MATCH, default="error"),
+        )
+        # Allocation reads `strategy` or `match_by`, never both.
+        if rule_fields["strategy"] not in (None, FAILED) and rule_fields["match_by"] not in ((), FAILED):
+            rule.problem("sets both 'strategy' and 'match_by'; only one is applied, choose one")
+            return FAILED
+        if condition.failed or rule.failed:
+            return FAILED
+        fields = dict(
+            name=name,
+            condition=all_or_failed(condition_fields),
+            allocation_rule=all_or_failed(rule_fields),
+        )
+        return all_or_failed(fields)
+
+    def __init__(self, config: Dict, config_path=None):
         """
-        Initialize VenueDistributor.
+        Initialise VenueDistributor.
 
         Args:
-            config_file: Path to YAML config file
-            config_dict: Dictionary config (alternative to file)
+            config: The resolved config, see `parse`
+            config_path: Where the config file was found
         """
-        super().__init__(config_file, config_dict)
+        super().__init__(config, config_path)
 
         # Initialize core attributes
-        self.venue_type = self.config.get("venue_type", "unknown")
-        self.activity_map_key = self.config.get("activity_map_key", "unknown")
-        self.subset_key = self.config.get("subset_key", None)
-        self.activity_type = self.config.get("activity_type", None)
+        self.venue_type = config["venue_type"]
+        self.activity_map_key = config["activity_map_key"]
+        self.subset_key = config["subset_key"]
+        self.activity_type = config["activity_type"]
 
         # One internal owner keeps the allocation state together.
         self.allocation = VenueAllocation(self)
 
-        self._pre_processed_filters = self._pre_process_filters(
-            self.config.get("eligibility", {}).get("global_filters", [])
-        )
-        self._pre_processed_match_attrs = self._pre_process_filters(
-            self.config.get("eligibility", {}).get("attributes", [])
-        )
-        self._pre_processed_exclude = self.config.get("eligibility", {}).get(
-            "exclude", {}
-        )
+        self.global_filters = config["eligibility"]["global_filters"]
+        self.exclusion = config["eligibility"]["exclude"]
 
         # State and tracking
         self.probability_cache = {}
@@ -86,17 +218,13 @@ class VenueDistributor(BaseDistributor):
 
         Builds a cache of {geo_unit_name: probability} for fast lookup during allocation.
         """
-        priority_config = self.config.get("eligibility", {}).get(
-            "priority_allocation", {}
-        )
+        priority_allocation = self.config["eligibility"]["priority_allocation"]
 
-        if not priority_config.get("enabled", False):
+        if not priority_allocation["enabled"]:
             return
 
-        groups = priority_config.get("groups", [])
-
-        for group in groups:
-            prob_config = group.get("probability_config")
+        for group in priority_allocation["groups"]:
+            prob_config = group["probability_config"]
 
             # Skip if no probability config or if it's a simple float
             if not prob_config or isinstance(prob_config, (int, float)):
@@ -106,7 +234,7 @@ class VenueDistributor(BaseDistributor):
             if prob_config.get("type") != "file":
                 continue
 
-            group_name = group.get("name")
+            group_name = group["name"]
             label = f"group '{group_name}': probability_config"
 
             retired = [k for k in RETIRED_PROBABILITY_KEYS if k in prob_config]
@@ -130,10 +258,7 @@ class VenueDistributor(BaseDistributor):
             if cache_key in self.probability_cache:
                 continue
 
-            paths = [
-                self._resolve_probability_path(p)
-                for p in as_path_list(file_path, f"{label}.file_path")
-            ]
+            paths = as_path_list(file_path, f"{label}.file_path")
             df = load_stacked_csv(
                 paths, label=label, key_column=lookup_column, column_policy="strict"
             )
@@ -158,27 +283,6 @@ class VenueDistributor(BaseDistributor):
                 f"{label}: loaded {len(df)} probabilities from column "
                 f"'{probability_column}' across {len(paths)} file(s)"
             )
-
-    def _resolve_probability_path(self, file_path):
-        """
-        Resolve portable path tokens (${data_root} etc.), then try the path
-        as-given (CWD-relative) before resolving against the project root.
-        """
-        resolved = pr.resolve(file_path)
-        full_path = Path(resolved)
-        if not full_path.is_absolute() and not full_path.exists():
-            if self.config_path:
-                # config_path is configs/<year>/distributors/xxx.yaml
-                project_root = self.config_path.parent.parent.parent
-                candidate = project_root / resolved
-                if candidate.exists():
-                    full_path = candidate
-            else:
-                logger.warning(
-                    f"Cannot resolve relative path '{file_path}' for a probability "
-                    f"file without a config_file path. Assuming absolute path."
-                )
-        return str(full_path)
 
     def _check_probability_coverage(self, world):
         """
@@ -208,8 +312,38 @@ class VenueDistributor(BaseDistributor):
                     f"geography.filter."
                 )
 
+    def person_attribute_reads(self):
+        eligibility = self.config["eligibility"]
+        return {
+            "eligibility.global_filters": filter_paths(eligibility["global_filters"]),
+            "eligibility.priority_allocation.groups.filters": tuple(
+                path for group in eligibility["priority_allocation"]["groups"] for path in filter_paths(group["filters"])
+            ),
+            "eligibility.attributes": tuple(attribute["name"] for attribute in eligibility["attributes"]),
+            "special_cases.condition.filters": tuple(
+                path for case in self.config["special_cases"] for path in filter_paths(case["condition"]["filters"])
+            ),
+            "validation.required_person_attributes": self.config["validation"]["required_person_attributes"],
+        }
+
+    def numerical_filter_reads(self):
+        eligibility = self.config["eligibility"]
+        return {
+            "eligibility.global_filters": numerical_filter_paths(eligibility["global_filters"]),
+            "eligibility.priority_allocation.groups.filters": tuple(
+                path
+                for group in eligibility["priority_allocation"]["groups"]
+                for path in numerical_filter_paths(group["filters"])
+            ),
+            "special_cases.condition.filters": tuple(
+                path for case in self.config["special_cases"] for path in numerical_filter_paths(case["condition"]["filters"])
+            ),
+        }
+
     def allocate(self, world):
         """Main entry point: Allocate people to venues."""
+        warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, world.people)
+        warn_about_non_numeric_values(self.numerical_filter_reads(), self.config_path, world.people)
         self.world = world
         self.allocated_this_run = 0
 
@@ -226,7 +360,7 @@ class VenueDistributor(BaseDistributor):
         self.venue_ids = {id(v) for v in venues}
 
         # Prepare spatial and attribute indices
-        if self.config.get("settings", {}).get("use_spatial_index", True):
+        if self.config["run"]["use_spatial_index"]:
             self._build_spatial_indices({self.venue_type: venues})
 
         self.allocation.build_attribute_index(venues)
@@ -248,9 +382,9 @@ class VenueDistributor(BaseDistributor):
 
         unallocated_total = special_unallocated
         if not eligible:
-            if unallocated_total:
-                self.allocation.handle_fallbacks(unallocated_total, venues, world)
+            unplaced = self.allocation.handle_fallbacks(unallocated_total, venues, world)
             self.allocation.log_allocation_summary(world, eligible_count=len(eligible))
+            self.allocation.log_unplaced_without_value(unplaced)
             return
 
         remaining, priority_unallocated = self._handle_priority_allocation(
@@ -261,9 +395,7 @@ class VenueDistributor(BaseDistributor):
         # Phase 3: Normal Allocation
         if remaining:
             vt = self.venue_type
-            deprioritize_flag = self.config.get("allocation", {}).get(
-                "deprioritize_flag"
-            )
+            deprioritize_flag = self.config["allocation_choices"]["deprioritize_flag"]
             if deprioritize_flag:
                 # Allocate people WITHOUT the flag (e.g. native workers) first
                 # so they claim capacity; people WITH it (e.g. redistributed
@@ -304,14 +436,14 @@ class VenueDistributor(BaseDistributor):
                 unallocated_total.extend(normal_unallocated)
 
         # Phase 4: Fallbacks and Verification
-        if unallocated_total:
-            self.allocation.handle_fallbacks(unallocated_total, venues, world)
+        unplaced = self.allocation.handle_fallbacks(unallocated_total, venues, world)
 
         # Phase 4.5: Enforce no empty venues (optional)
-        if self.config.get("allocation", {}).get("enforce_no_empty_venues", False):
+        if self.config["allocation_choices"]["enforce_no_empty_venues"]:
             self._enforce_no_empty_venues(venues)
 
         self.allocation.log_allocation_summary(world, eligible_count=len(eligible))
+        self.allocation.log_unplaced_without_value(unplaced)
         # self.allocation.check_priority_coverage(world) # Temporarily disabled for performance (slow 630k scan)
 
     def _enforce_no_empty_venues(self, venues):
@@ -439,40 +571,20 @@ class VenueDistributor(BaseDistributor):
         )
 
     def _prepare_vectorized_data(self, people: List):
-        """Build population arrays for all attributes used in filters."""
-        attrs = set()
-        numerical_attrs = set()
-        configs = [
-            self.config.get("eligibility", {}).get("global_filters", []),
-            *[
-                g.get("filters", [])
-                for g in self.config.get("eligibility", {})
-                .get("priority_allocation", {})
-                .get("groups", [])
-            ],
+        """Build population arrays for every path the global and priority group filters read."""
+        eligibility = self.config["eligibility"]
+        filters = [
+            *eligibility["global_filters"],
+            *(rule for group in eligibility["priority_allocation"]["groups"] for rule in group["filters"]),
         ]
-        for filter_list in configs:
-            for f in filter_list:
-                attr = f.get("attribute")
-                if attr:
-                    attrs.add(attr)
-                    if f.get("type") == "numerical":
-                        numerical_attrs.add(attr)
-
-        self._build_population_arrays(
-            people, attributes=list(attrs), numerical_attributes=list(numerical_attrs)
-        )
+        self._build_population_arrays(people, filters)
 
     def _get_unassigned_people(self, world) -> List:
         """Get people for allocation based on require_unassigned setting."""
-        require_unassigned = self.config.get("eligibility", {}).get(
-            "require_unassigned", True
-        )
+        require_unassigned = self.config["eligibility"]["require_unassigned"]
         unassigned = []
 
-        required_attrs = self.config.get("validation", {}).get(
-            "required_person_attributes", []
-        )
+        required_attrs = self.config["validation"]["required_person_attributes"]
         activity_map_key = self.activity_map_key
 
         for person in world.people:
@@ -498,27 +610,26 @@ class VenueDistributor(BaseDistributor):
         self, eligible_people: List, venues: List
     ) -> Tuple[List, List]:
         """Handle priority allocation groups (processed before normal allocation)."""
-        priority_config = self.config.get("eligibility", {}).get(
-            "priority_allocation", {}
-        )
-        if not priority_config or not priority_config.get("enabled", False):
+        priority_allocation = self.config["eligibility"]["priority_allocation"]
+        if not priority_allocation["enabled"]:
             return eligible_people, []
 
-        groups = priority_config.get("groups", [])
+        groups = priority_allocation["groups"]
         logger.info("=" * 60)
         logger.info(f"PHASE 2: Priority allocation ({len(groups)} groups)")
 
         remaining_people = list(eligible_people)
         unallocated_priority_people = []
         all_priority_people = []
+        placed_ids = set()
 
         # Sort groups by priority
-        groups_sorted = sorted(groups, key=lambda g: g.get("priority", 999))
+        groups_sorted = sorted(groups, key=lambda group: group["priority"])
 
         for group in groups_sorted:
-            group_name = group.get("name", "unnamed")
-            filters = self._pre_process_filters(group.get("filters", []))
-            allow_overflow = group.get("allow_overflow", False)
+            group_name = group["name"]
+            filters = group["filters"]
+            allow_overflow = group["allow_overflow"]
 
             group_people = []
 
@@ -546,14 +657,14 @@ class VenueDistributor(BaseDistributor):
                 group_people = [
                     p
                     for p in remaining_people
-                    if self.allocation.person_matches_filters(p, filters)
+                    if person_matches_filters(p, filters)
                 ]
 
             if not group_people:
                 continue
 
             # Probability filtering
-            prob_config = group.get("probability_config")
+            prob_config = group["probability_config"]
             if prob_config:
                 group_people = self.allocation.apply_probability_filter(
                     group_people, prob_config, group_name
@@ -576,7 +687,7 @@ class VenueDistributor(BaseDistributor):
             # the existing sort, so it costs nothing extra) breaks the sex ordering while
             # preserving the age_desc priority via the primary key.
             randomize = not allow_overflow
-            if priority_config.get("priority_order") == "age_desc":
+            if priority_allocation["priority_order"] == "age_desc":
                 if randomize:
                     group_people.sort(key=lambda p: (-p.age, np.random.random()))
                 else:
@@ -586,31 +697,32 @@ class VenueDistributor(BaseDistributor):
 
             logger.info(f"Group '{group_name}': {len(group_people)} selected")
 
-            if allow_overflow:
-                original_when_full = self.config.get("allocation", {}).get(
-                    "when_full", "exclude"
-                )
-                self.config.setdefault("allocation", {})["when_full"] = "overflow"
+            placed = self.allocation.allocate_group(
+                group_people,
+                venues,
+                allow_overflow=allow_overflow,
+                group_search_limits=group["search_limits"],
+                allocation=overflowing(self.config["allocation"]) if allow_overflow else None,
+            )
 
-            try:
-                allocated_count = self.allocation.allocate_group(
-                    group_people,
-                    venues,
-                    allow_overflow=allow_overflow,
-                    group_search_limits=group.get("search_limits"),
-                )
-            finally:
-                if allow_overflow:
-                    self.config["allocation"]["when_full"] = original_when_full
-
-            # Tracking
-            for p in group_people:
-                if self.activity_map_key not in p.activity_map:
-                    unallocated_priority_people.append(p)
-
-            self.allocated_this_run += allocated_count
+            self.allocated_this_run += len(placed)
             all_priority_people.extend(group_people)
 
+            # Groups' filters may overlap (university: 18-22 from one household pattern, then
+            # any 18-22). Someone this group placed is not offered to later groups, or they
+            # would be placed again, a member of two venues. Someone it selected but could not
+            # place, or who lost its draw, stays eligible for the groups after it.
+            placed_ids.update(p.id for p in placed)
+            remaining_people = [p for p in remaining_people if p.id not in placed_ids]
+
+        # Selected by some group but placed by none: handed to the fallbacks, once each.
+        seen = set()
+        for p in all_priority_people:
+            if p.id not in placed_ids and p.id not in seen:
+                seen.add(p.id)
+                unallocated_priority_people.append(p)
+
+        # Normal allocation is for people no group selected.
         priority_ids = {p.id for p in all_priority_people}
         remaining_people = [p for p in remaining_people if p.id not in priority_ids]
 
@@ -618,7 +730,7 @@ class VenueDistributor(BaseDistributor):
 
     def _allocate_normal(self, people: List, venues: List) -> List:
         """Normal allocation for people not handled by special cases."""
-        batch_by = self.config.get("allocation", {}).get("batch_by", "geo_unit")
+        batch_by = self.config["allocation_choices"]["batch_by"]
         if batch_by == "geo_unit":
             return self.allocation.allocate_by_geo_unit(people, venues)
         else:

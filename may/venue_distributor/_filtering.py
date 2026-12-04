@@ -1,24 +1,78 @@
 import logging
 import numpy as np
-from typing import List, Dict, Any
+from typing import Any, Dict, List, Mapping, Sequence
+from .distributor_settings import normalise_match_value
 from .probability import ProbabilityConfigError, probability_cache_key
 from may.utils.attribute_access import _compile_attribute, get_attribute
 
 logger = logging.getLogger(__name__)
 
 
+def person_matches_filters(person, filters: Sequence[Dict]) -> bool:
+    """True when `person` passes every person filter; a person with no value (None or NaN) fails."""
+    for filter_rule in filters:
+        # Compiled once per attribute path; later calls hit the cache.
+        person_value = _compile_attribute(filter_rule["attribute"])(person)
+        if is_missing_value(person_value) or not _condition_holds(person_value, filter_rule):
+            return False
+    return True
+
+
+def is_missing_value(value) -> bool:
+    """True for a value a person filter treats as no value: None, NaN or blank text."""
+    if value is None:
+        return True
+    if isinstance(value, (float, np.floating)):
+        return bool(np.isnan(value))
+    return isinstance(value, str) and not value.strip()
+
+
+def numeric_filter_value(value):
+    """A known (not missing) value as a float for `min`/`max`, or None when it is not a number.
+
+    Numbers and numeric text (" 17.5 ", "1e3") convert; other text and booleans are None."""
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        number = float(value.strip() if isinstance(value, str) else value)
+    except (TypeError, ValueError):
+        return None
+    return None if np.isnan(number) else number
+
+
+def _condition_holds(person_value, filter_rule: Dict) -> bool:
+    """True when a known (not missing) `person_value` meets the filter; a `present` filter always does."""
+    if filter_rule["type"] == "numerical":
+        number = numeric_filter_value(person_value)
+        if number is None:
+            return False
+        if filter_rule["min"] is not None and number < filter_rule["min"]:
+            return False
+        if filter_rule["max"] is not None and number > filter_rule["max"]:
+            return False
+    elif filter_rule["type"] == "categorical":
+        # Compared normalised, as the vectorised path compares them: "1", 1 and 1.0 are one value.
+        key = normalise_match_value(person_value, case_sensitive=True)
+        if key not in {normalise_match_value(value, case_sensitive=True) for value in filter_rule["values"]}:
+            return False
+    return True
+
+
 class _FilteringMixin:
     def apply_global_filters(self, people: List) -> List:
         """
-        Apply global filters and exclusions to a list of people.
+        Apply the owner's global filters and exclusions to a list of people.
         Vectorized where possible if people list is large.
         """
+        global_filters = self.owner.global_filters
+        household_exclusions = self.owner.exclusion["households"]
+
         # vectorized path
         if (
             hasattr(self.owner, "population_arrays")
             and self.owner.population_arrays
             and len(people) > 1000
-            and self.owner._can_vectorize_filters(self.owner._pre_processed_filters)
+            and self.owner._can_vectorize_filters(global_filters)
         ):
 
             indices = []
@@ -31,7 +85,7 @@ class _FilteringMixin:
             if len(indices) == len(people):
                 indices_arr = np.array(indices, dtype=np.int32)
                 filtered_indices = self.owner._apply_filters_vectorized(
-                    indices_arr, self.owner._pre_processed_filters
+                    indices_arr, global_filters
                 )
                 survivors = self.owner.population_arrays["people"][
                     filtered_indices
@@ -40,14 +94,11 @@ class _FilteringMixin:
                 # Exclusions depend on residence.properties (e.g. household
                 # original_pattern), so apply them scalar-ly to the
                 # already-filtered survivors.
-                pre_processed_exclude = getattr(
-                    self.owner, "_pre_processed_exclude", {}
-                )
-                if pre_processed_exclude:
+                if household_exclusions:
                     survivors = [
                         p
                         for p in survivors
-                        if not self.person_excluded(p, pre_processed_exclude)
+                        if not self.person_excluded(p, household_exclusions)
                     ]
                 return survivors
 
@@ -56,28 +107,13 @@ class _FilteringMixin:
         filtered_by_global = 0
         filtered_by_exclusions = 0
 
-        pre_processed_filters = getattr(self.owner, "_pre_processed_filters", [])
-        pre_processed_exclude = getattr(self.owner, "_pre_processed_exclude", {})
-
-        # Pre-cache getters for performance
-        if pre_processed_filters and "getter" not in pre_processed_filters[0]:
-            for f in pre_processed_filters:
-                f["getter"] = _compile_attribute(f["attribute"])
-
         for person in people:
-            match = True
-            for f in pre_processed_filters:
-                val = f["getter"](person)
-                if val is None or not self._check_condition(val, f):
-                    match = False
-                    break
-
-            if not match:
+            if not person_matches_filters(person, global_filters):
                 filtered_by_global += 1
                 continue
 
-            if pre_processed_exclude and self.person_excluded(
-                person, pre_processed_exclude
+            if household_exclusions and self.person_excluded(
+                person, household_exclusions
             ):
                 filtered_by_exclusions += 1
                 continue
@@ -92,85 +128,22 @@ class _FilteringMixin:
 
         return eligible
 
-    def person_matches_filters(self, person, filters: List[Dict]) -> bool:
-        """Check if person matches all filters in a group."""
-        if not filters:
-            return True
+    def person_excluded(self, person, household_exclusions: Mapping[str, Any]) -> bool:
+        """Check if person's household has any excluded property value."""
+        res_venue = person.residence
+        if res_venue is None or res_venue.type != "household":
+            return False
 
-        is_pre_processed = "is_nested" in filters[0]
-
-        if is_pre_processed:
-            for filter_rule in filters:
-                person_value = self._get_person_value_preprocessed(person, filter_rule)
-                if person_value is None:
-                    return False
-
-                if not self._check_condition(person_value, filter_rule):
-                    return False
-            return True
-        else:
-            # Fallback for raw filters
-            for filter_rule in filters:
-                attr_name = filter_rule.get("attribute")
-                person_value = self._get_person_value_raw(person, attr_name)
-                if person_value is None:
-                    return False
-
-                if not self._check_condition(person_value, filter_rule):
-                    return False
-            return True
-
-    def _get_person_value_preprocessed(self, person, filter_rule: Dict) -> Any:
-        """Get value using pre-processed filter rule information."""
-        # Check for direct attributes for speed
-        attr = filter_rule["attribute"]
-        if attr == "age":
-            return person.age
-        if attr == "sex":
-            return person.sex
-        return get_attribute(person, attr)
-
-    def _get_person_value_raw(self, person, attr_name: str) -> Any:
-        """Fallback for raw filters without pre-processing."""
-        return get_attribute(person, attr_name)
-
-    def _check_condition(self, person_value, filter_rule: Dict) -> bool:
-        filter_type = filter_rule.get("type", "numerical")
-        if filter_type == "numerical":
-            min_val = filter_rule.get("min")
-            max_val = filter_rule.get("max")
-            if min_val is not None and person_value < min_val:
-                return False
-            if max_val is not None and person_value > max_val:
-                return False
-        elif filter_type == "categorical":
-            val = filter_rule.get("value")
-            vals = filter_rule.get("values")
-            if val is not None and person_value != val:
-                return False
-            if vals is not None and person_value not in vals:
-                return False
-        return True
-
-    def person_excluded(self, person, exclude_config: dict) -> bool:
-        """Check if person should be excluded based on exclusion rules."""
-        household_exclusions = exclude_config.get("households", {})
-        if household_exclusions:
-            res_venue = person.residence
-            if res_venue is None or res_venue.type != "household":
-                return False
-
-            for property_name, exclude_value in household_exclusions.items():
-                if hasattr(res_venue, "properties") and isinstance(
-                    res_venue.properties, dict
-                ):
-                    actual_value = res_venue.properties.get(property_name)
-                    if actual_value == exclude_value:
-                        if self.verbose:
-                            logger.debug(
-                                f"Person {person.id} excluded: household.{property_name} == '{actual_value}'"
-                            )
-                        return True
+        if not isinstance(getattr(res_venue, "properties", None), dict):
+            return False
+        for property_name, exclude_value in household_exclusions.items():
+            actual_value = res_venue.properties.get(property_name)
+            if actual_value == exclude_value:
+                if self.verbose:
+                    logger.debug(
+                        f"Person {person.id} excluded: household.{property_name} == '{actual_value}'"
+                    )
+                return True
         return False
 
     def apply_probability_filter(

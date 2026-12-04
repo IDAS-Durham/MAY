@@ -10,8 +10,16 @@ The activity allows disease modeling to track visits to contacts' homes.
 
 import logging
 from pathlib import Path
-from typing import Dict, Any
-from may.utils.yaml_loader import load_yaml
+from typing import Any, Dict, Tuple
+from may.preflight.config_reader import FAILED, all_or_failed
+from may.venue_distributor._filtering import person_matches_filters
+from may.venue_distributor.distributor_settings import parse_filters
+from may.venue_distributor._attribute_check import (
+    filter_paths,
+    numerical_filter_paths,
+    warn_about_attributes_nobody_has,
+    warn_about_non_numeric_values,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,43 +36,48 @@ class SocialContactVisitDistributor:
     not by direct venue allocation.
     """
 
-    def __init__(self, config_file: str = None, config_dict: Dict = None):
+    @classmethod
+    def parse(cls, reader, context):
+        """Its own schema, recorded through `reader`; it shares no checks with `BaseDistributor`,
+        so its resolved config holds only its own keys."""
+        source_property_key = reader.section("source", default={}).name(
+            "property_key", default="social_contacts", give="the person property holding contact ids"
+        )
+        max_contacts = reader.whole_number("max_contacts", default=None)
+        if max_contacts not in (None, FAILED) and max_contacts < 1:
+            reader.problem(f"must be a whole number, 1 or more; got {max_contacts!r}", at="max_contacts")
+            max_contacts = FAILED
+        settings = dict(
+            activity_map_key=reader.name(
+                "activity_map_key", default="visit_social_contact", give="the activity visits are registered under"
+            ),
+            activity_type=reader.name("activity_type", default="household", give="the venue type visited"),
+            source_property_key=source_property_key,
+            subset_key=reader.name("subset_key", default="visitor", give="the venue subset visitors join"),
+            max_contacts=max_contacts,
+            global_filters=parse_filters(reader.section("eligibility", default={}), "global_filters"),
+        )
+        return all_or_failed(settings)
+
+    def __init__(self, config: Dict, config_path=None):
         """
-        Initialize SocialContactVisitDistributor.
+        Initialise SocialContactVisitDistributor from its resolved config; reads no file.
 
         Args:
-            config_file: Path to YAML config file
-            config_dict: Dictionary config (alternative to file)
+            config: The resolved config, see `parse`
+            config_path: Where the config file was found
         """
-        # Load config
-        if config_file:
-            self.config = load_yaml(config_file)
-            self.config_path = Path(config_file)
-        elif config_dict:
-            self.config = config_dict
-            self.config_path = None
-        else:
-            raise ValueError("Must provide either config_file or config_dict")
+        self.config = config
+        self.config_path = Path(config_path) if config_path is not None else None
 
-        # Core configuration
-        self.activity_map_key = self.config.get(
-            "activity_map_key", "visit_social_contact"
-        )
-        self.activity_type = self.config.get("activity_type", "household")
-
-        # Source configuration - where to find social contacts
-        source_config = self.config.get("source", {})
-        self.source_property_key = source_config.get("property_key", "social_contacts")
-
-        # Subset configuration - which subset to add visitors to
-        self.subset_key = self.config.get("subset_key", "visitor")
-
-        # Optional limits
-        self.max_contacts = self.config.get("max_contacts", None)
-
-        # Eligibility filters
-        self.eligibility = self.config.get("eligibility", {})
-        self.global_filters = self.eligibility.get("global_filters", [])
+        self.activity_map_key = config["activity_map_key"]
+        self.activity_type = config["activity_type"]
+        # Where to find social contacts
+        self.source_property_key = config["source_property_key"]
+        # Which subset to add visitors to
+        self.subset_key = config["subset_key"]
+        self.max_contacts = config["max_contacts"]
+        self.global_filters = config["global_filters"]
 
         # Statistics
         self.stats = {
@@ -81,42 +94,13 @@ class SocialContactVisitDistributor:
             f"max_contacts={self.max_contacts}"
         )
 
-    def _check_eligibility(self, person) -> bool:
-        """
-        Check if a person is eligible based on global filters.
+    def person_attribute_reads(self) -> Dict[str, Tuple[str, ...]]:
+        """YAML section → the person attribute paths this distributor reads from it by name."""
+        return {"eligibility.global_filters": filter_paths(self.global_filters)}
 
-        Args:
-            person: Person object to check
-
-        Returns:
-            True if person passes all filters
-        """
-        for filter_config in self.global_filters:
-            attribute = filter_config.get("attribute", "")
-
-            # Get attribute value (support nested attributes)
-            if attribute.startswith("properties."):
-                prop_name = attribute.split(".", 1)[1]
-                value = person.properties.get(prop_name)
-            elif hasattr(person, attribute):
-                value = getattr(person, attribute)
-            else:
-                continue
-
-            # Check filter conditions
-            if "values" in filter_config:
-                if value not in filter_config["values"]:
-                    return False
-
-            if "min" in filter_config:
-                if value is None or value < filter_config["min"]:
-                    return False
-
-            if "max" in filter_config:
-                if value is None or value > filter_config["max"]:
-                    return False
-
-        return True
+    def numerical_filter_reads(self) -> Dict[str, Tuple[str, ...]]:
+        """YAML section → the person attribute paths its `min`/`max` filters read."""
+        return {"eligibility.global_filters": numerical_filter_paths(self.global_filters)}
 
     def allocate(self, world) -> Dict[str, Any]:
         """
@@ -134,6 +118,9 @@ class SocialContactVisitDistributor:
         Returns:
             Statistics dictionary
         """
+        people = world.population.get_all_people()
+        warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, people)
+        warn_about_non_numeric_values(self.numerical_filter_reads(), self.config_path, people)
         logger.info(f"Starting social contact visit allocation...")
         logger.info(f"  Source property: {self.source_property_key}")
         logger.info(f"  Activity key: {self.activity_map_key}")
@@ -143,8 +130,7 @@ class SocialContactVisitDistributor:
         for person in all_people:
             self.stats["people_processed"] += 1
 
-            # Check eligibility
-            if not self._check_eligibility(person):
+            if not person_matches_filters(person, self.global_filters):
                 continue
 
             # Get social contacts

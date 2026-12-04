@@ -83,12 +83,13 @@ population:
 population:
   type: "explicit_batch"
   data_dir: "1911_data/population"
+  level: MGU   # one <unit>_pop.csv per unit of this geography level
   column_mapping:
     age: "Age"
     sex: "Sex"
 ```
 
-`column_mapping` maps engine attribute names to CSV column names. Any additional columns listed are loaded as per-person attributes. `filename` is required for `type: "explicit"` and ignored for `type: "explicit_batch"`.
+`column_mapping` maps engine attribute names to CSV column names. Any additional columns listed are loaded as per-person attributes. `filename` is required for `type: "explicit"` and ignored for `type: "explicit_batch"`. `level` is required for `type: "explicit_batch"`: one `<unit>_pop.csv` is read per unit of that geography level.
 
 ---
 
@@ -112,20 +113,13 @@ households:
   data_dir: "data/households"
   data_file: "households.csv"
   config_file: "configs/2021/households/households_config.yaml"
-  strategy_file: "configs/2021/households/allocation_strategy.yaml"
 ```
 
 `enabled: false` skips household allocation entirely.
 
 `data_file` is a CSV of household composition counts per geo unit. `config_file` defines age categories and demotion/promotion rules — see [Households Config](households/households-config.md).
 
-Three allocation modes are selected by which optional files are set:
-
-| Mode | How to activate |
-|---|---|
-| Unified strategy (households + communal venues) | Set `strategy_file`; see [Allocation Strategy](households/allocation-strategy.md) |
-| Household-only multi-round | Set `rounds_file`; set `strategy_file: null` |
-| Single-pass (simple) | Set both `strategy_file` and `rounds_file` to `null` |
+**Which strategy file runs.** The `residence_allocation` timeline step's `config:` names the allocation strategy (see [Allocation Strategy](households/allocation-strategy.md)); it is the one source. It is found with the usual lookup: as written (absolute, or relative to the working directory), then under `data_dir`. There is no default path. The `households` block is checked only when the timeline has a `residence_allocation` step; a blank `households:` is a problem.
 
 ---
 ---

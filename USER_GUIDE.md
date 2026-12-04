@@ -152,18 +152,20 @@ Paths in the configs are not written out in full. Three variables are declared a
 the top of `config.yaml` and substituted everywhere:
 
 ```yaml
-# config_root: /absolute/path/to/configs/2021   # optional; defaults to this file's directory
-data_root: data                                  # set to an absolute path for collaboration
-# output_root: /absolute/path/to/output          # optional; defaults to {CWD}/output
+# config_root: /absolute/path/to/configs/2021  # optional; defaults to this file's directory
+data_root: ../../data                             # relative to this file; or an absolute path
+output_root: ../../output                         # optional; defaults to this file's output/ folder
 ```
 
 | Variable | Default | Used for |
 |---|---|---|
 | `${config_root}` | the directory holding `config.yaml` | Pointers to the other YAMLs (`${config_root}/venues/venues_config.yaml`). |
-| `${data_root}` | `data` | Every CSV path (`${data_root}/geography`). |
-| `${output_root}` | `{CWD}/output` | Where the HDF5 and debug files land. |
+| `${data_root}` | none: using `${data_root}` unset is a problem | Every CSV path (`${data_root}/geography`). |
+| `${output_root}` | `output/` next to `config.yaml` | Where the HDF5 and debug files land. |
 
-Set `data_root` to an absolute path when several people share one data directory.
+A relative root is relative to the folder holding `config.yaml`, not to where you
+run the command. Set `data_root` to an absolute path when several people share one
+data directory.
 Every example below shows the real form used in the shipped configs, so what you
 read here matches what you see when you open the file.
 
@@ -173,14 +175,14 @@ The rest of `config.yaml` divides into the sections that follow.
 
 | Key | What it does |
 |---|---|
-| `data_dir` | Base folder the file paths below resolve against. |
+| `data_dir` | Base folder the file paths below resolve against; relative to this config file. Omit it to resolve them against this config file's folder. |
 | `hierarchy_file` | The hierarchy CSV. Takes a single path, or a list of paths that the engine stacks into one table (the UK build lists one file per nation). |
 | `coord_files` | Mapping of level → coordinate CSV(s), same path-or-list rule. Omit a level to load it without coordinates. |
 | `levels` | Names of the geographical hierarchy levels, smallest → largest. The UK build uses `["SGU", "MGU", "LGU", "XLGU"]` (Output Area → MSOA → Local Authority → Region/Nation). |
 | `load_all` | `true` to build the entire dataset, `false` to use the filter below. |
 | `filter.level` | Which level the filter applies to (`SGU`, `MGU`, `LGU`, `XLGU`). |
 | `filter.codes` | Inline list of codes to include (small lists). |
-| `filter.file` | Path to a text file with one code per line (large lists). |
+| `filter.file` | Path to a text file with one code per line (large lists); a data file, under `data_dir`. |
 
 When several files are listed, they must all exist and share the same columns, and no
 unit may appear in two files. Any violation stops the run with a message naming the
@@ -401,7 +403,7 @@ Catalogue of all venue types. Every entry sits under a single top-level
 venue_types:
   hospital:
     enabled: true                     # set false to skip this venue type entirely
-    filename:                         # one path, or a list to stack; under data/venues/
+    filename:                         # one path, or a list to stack; under venues.data_dir
       - medical/hospitals/EW_hospitals.csv
       - medical/hospitals/SCT_hospitals.csv
       - medical/hospitals/NI_hospitals.csv
@@ -761,6 +763,7 @@ Field reference:
 | Key | What it does |
 |---|---|
 | `distributor_type` | Must be `"route"`. |
+| `legs_table` | Required unless `pool_rule` is set. The routing table: one path, or a list of paths stacked into one table (same columns; each `(origin_mgu, dest_mgu, mode_class, leg_idx)` in one file only). |
 | `leg_venue_type` | Venue type materialised once per `line_id`. Must be a venue type the world knows (e.g. `train_line`, `tube_line`, `bus_line`). The line venue is attached to a rider's residence MGU purely for stable HDF5 partitioning, so its `geo_unit` is not the line's location. |
 | `leg_subset_key` | Subset every rider is added to on each leg venue (e.g. `rider`). |
 | `origin_source` / `destination_source` | Recipe to derive the O/D key. `type: ancestor` reads a unit (`from: geographical_unit` or `from: properties.<name>`) and rolls it up to `level`. `type: property` uses a raw property string. |
@@ -1104,3 +1107,474 @@ Then ensure all CSVs under `data/` reflect 2021 inputs (see §6.3) and run:
 ```bash
 python create_world.py --config configs/2021/config.yaml --filename england_2021.h5
 ```
+
+---
+
+## 11. Config checks: what changed
+
+Every config block and step file is now checked once, before the build, by the same
+rules. If your configs passed before, they almost certainly still pass; the changes
+below are in what counts as a mistake and how mistakes are reported. All shipped
+configs under `configs/` pass.
+
+### 11.1 One mistake, one finding
+
+A key with the wrong kind of value is now reported once, and the checks that depend
+on it are skipped. Before, a blank `households:` block gave three `not set` findings
+(one per missing key); now it gives one:
+
+```text
+before:  households.data_dir: not set; there is no default
+         households.config_file: not set; there is no default
+         households.data_file: not set; there is no default
+after:   households: left blank; give a value
+```
+
+### 11.2 A blank key is always a mistake
+
+A key written with nothing after it (`venue_types:`, `settings:`, `column_policy:`,
+`rules_file:`, a serialisation section, a top-level block such as `households:`)
+used to be read as "use the default" in some places. It is now always a problem.
+Remove the key to get the default. The message says which applies:
+
+```text
+optional key:  geography.data_dir: left blank; give a value, or remove the key to use the default
+required key:  geography.levels: left blank; give a list of level names
+```
+
+### 11.3 Whole numbers are read as text where a name or path is expected
+
+A name, path or level written as a whole number (`venue_type: 2021`,
+`filename: 1911`, a venue type or column named `1`) is now read as the text
+`"2021"` rather than rejected. Decimals and `true`/`false` are still rejected, with
+a hint to put them in quotes.
+
+### 11.4 Standard wording
+
+Wrong-type and unknown-value messages now use one form everywhere:
+
+```text
+before:  geography.filter: must be a mapping; got sequence (list)
+after:   geography.filter: must be a mapping; got a list
+
+before:  geography.levels: must be a list of level names; got 'SGU'
+after:   geography.levels: must be a list; got text 'SGU'
+```
+
+An empty list where a list of names is needed (e.g. `venue_types: []`) is reported
+as empty.
+
+### 11.5 List positions count from 1
+
+Every `[n]` in a finding counts from 1, matching how you count lines in the YAML.
+Serialisation lists used to count from 0:
+
+```text
+before:  serialization.config_file (…/serialization_config.yaml): population.properties[1]: must be a name; got None
+after:   serialization.config_file (…/serialization_config.yaml): population.properties[2]: left blank; give a name
+```
+
+### 11.6 Timeline findings are keyed at the step's `type` or `config`
+
+```text
+before:  timeline.steps[4] (${config_root}/distributors/school_distributor.yaml): eligibility: must be a mapping; got scalar (int)
+after:   timeline.steps[4].config (…/distributors/school_distributor.yaml): eligibility: must be a mapping; got a whole number 5
+
+before:  timeline.steps[4] (${config_root}/distributors/nope.yaml): config: not found; tried …/distributors/nope.yaml
+after:   timeline.steps[4].config: not found; tried …/distributors/nope.yaml
+
+before:  timeline.steps[4] (…): type: unknown step type 'distribtor'; expected one of ['attribute', …]
+after:   timeline.steps[4].type: must be one of attribute, child_creator, distributor, residence_allocation; got text 'distribtor'
+```
+
+The file shown is the one actually found, not the path as written. Steps of a
+disabled timeline (`enabled: false`) are still checked.
+
+### 11.7 Error headers
+
+When a build stops on a bad config, the header now has one form for every part of
+the world and no longer names the file (the findings below it do):
+
+```text
+before:  Geography config has 2 problem(s):
+         Distributor config configs/2021/distributors/school_distributor.yaml cannot be used.
+after:   Geography config cannot be used: 2 problems.
+         Distributor config cannot be used: 1 problem.
+```
+
+### 11.8 Other changes
+
+- **`households.strategy_file` is gone.** The `residence_allocation` step's
+  `config:` is the one place that names the allocation strategy. A leftover
+  `strategy_file` key is ignored; delete it.
+- **Geo levels in step files are checked before the build.** A distributor,
+  attribute or allocation-strategy file naming a level that is not in
+  `geography.levels` is now a preflight problem, not a mid-build crash.
+- **Findings are logged once, at WARNING.** Preflight logs the combined report once,
+  before the build. Households warnings (e.g. `rules_file` not set) used to be
+  logged at INFO.
+- **Child creator `member_filters:`** left blank is now a problem.
+- **Households `demotion` block is checked before the build.** `demotion` and its
+  `enabled` (true/false), `max_attempts` and `min_household_size` (whole numbers)
+  must be set. A missing, blank or wrong-type value used to pass preflight and then
+  crash the build at the first household round. `priority` and `validation_rules`
+  stay optional; a blank `priority:` still means no priorities.
+
+### 11.9 Distributor settings: one default each, more keys checked
+
+The shared distributor sections (`settings`, `venue_selection`, `allocation`,
+`eligibility`, `validation`, and single_venue's `fallback`) are read once, before the
+build, with one default per key. Where two parts of the code used to disagree on a
+default, the one below now applies everywhere, so a config that leaves the key out
+may place people differently:
+
+| Key left out                    | Now                 | Before, in some code paths               |
+|---------------------------------|---------------------|------------------------------------------|
+| `venue_selection.search_limits` | `[count × 4]`       | `[20]`                                   |
+| `venue_selection.consider_by`   | `count`             | none, so the wider search tiers were skipped |
+| `venue_selection.max_distance`  | `10`                | none, so `relax_distance` did not widen it |
+
+Keys that used to pass preflight unchecked are now checked, and a wrong kind of value
+is a problem: filter `min`/`max`/`values` (filter rules: §12.6); `eligibility.exclude` (only
+`households` is allowed); `require_unassigned`; priority group keys;
+`required_person_attributes`; match attribute venue rules; special-case
+`condition.filters`; single_venue's `allocation` choices; `fallback.relax_params`.
+An empty `search_limits: []` is a problem.
+
+A blank filter bound (`min:` or `min: null`) is a problem; remove the key for no
+bound (§12.6).
+
+### 11.10 One bad list item hides the checks that need the whole list
+
+When an item in a list is wrong, the checks that need the whole list are skipped
+until it is fixed. Fix the reported item and run again: more findings may then
+appear. This applies to timeline per-step checks, multi_venue `venue_type_config`,
+`venue_manager` per venue type, `global_filters` and `member_filters` per filter,
+`match_by`, priority `groups`, attribute assignment per item and serialisation
+`properties`.
+
+### 11.11 More distributor keys checked
+
+Every distributor type is now read in full before the build. Keys that used to pass
+preflight unchecked are now a problem if they hold the wrong kind of value:
+
+- **Must be a name** (not a list or mapping): single_venue `activity_map_key`,
+  `subset_key`, `activity_type`; property_matching `subset_key`, `activity_type`;
+  resident_linked `resident_subset`, `activity_map_key`, `subset_key`; multi_venue
+  `subset_key`; route `leg_subset_key`, `class_filter`.
+- **Must be set:** `match_by[n].source` and `match_by[n].target`; multi_venue
+  participation `row_filters[n].csv_column` and `row_filters[n].person_attribute`.
+- **social_contact_visit filters:** `min` and `max` must be numbers, `values` a list.
+- **multi_venue:** `venue_type_config.<type>.count` must be a whole number.
+- **route:** `leg_metadata`, `class_map` and `on_miss.set` must be mappings,
+  `require_properties` a list, and `origin_source.from` and `destination_source.from`
+  text. A blank `on_miss:` is a problem (see 11.2).
+
+---
+
+## 12. Person filters: one rule everywhere
+
+Every distributor now reads and applies person filters (`global_filters`, priority
+group and special-case `filters`) the same way. A config
+that filters on attributes everyone has will place the same people as before, unless
+noted below.
+
+### 12.1 A person with no value fails the filter
+
+A person with no value for a filtered attribute (the attribute is absent, `None`,
+NaN, or blank text such as `""`) now fails that filter in every distributor (blank
+text: §12.7). Before:
+
+- **social_contact_visit** skipped a filter on a built-in the person lacked, and let a
+  person with no value through `min`/`max` bounds.
+- **The fast (vectorised) filter path** read a missing number as `0`, so `max: 17`
+  let in people with no value, and cut decimals (`17.9` became `17`). It also missed
+  some `properties.` values that the slow path found.
+
+### 12.2 Categorical values compare as one value
+
+`"1"`, `1` and `1.0` are now one value, and surrounding spaces are ignored. Case still
+matters. Before, a `values:` list whose entries matched nobody could, on the fast path,
+pass everyone; it now passes nobody.
+
+### 12.3 resident_linked numerical filters
+
+Numerical `visitor_eligibility.global_filters` were compared against internal category
+codes, not the person's value. They now compare against the value.
+
+### 12.4 social_contact_visit uses the shared filter layout
+
+Its `eligibility.global_filters` now take the same keys as every other distributor
+(§12.6):
+
+```yaml
+eligibility:
+  global_filters:
+    - attribute: age
+      min: 18
+      max: 64
+    - attribute: sex
+      values: ["f"]
+```
+
+No shipped config uses social contact filters.
+
+### 12.5 Warning: no person has an attribute
+
+When a distributor step starts, it checks each person attribute it reads by name. If no
+person has one (a misspelling, say), it logs one warning per attribute, then runs as
+before, so every person fails that filter:
+
+```text
+WARNING …/distributors/school_distributor.yaml: no person has attribute 'aeg' (read by eligibility.global_filters); did you mean 'age'?
+```
+
+An attribute counts as had if one person has it, even as `None`. A `residence.`
+path counts as had for anyone without a residence, so a misspelt `residence.` path may
+not warn. What each distributor checks:
+
+| Distributor          | Sections checked |
+|----------------------|------------------|
+| single_venue         | `eligibility.global_filters`, priority group `filters`, match attribute names, special-case `filters`, `validation.required_person_attributes` |
+| multi_venue          | `eligibility.global_filters` (only `age` is applied there, as before) |
+| resident_linked      | `visitor_eligibility.global_filters` |
+| social_contact_visit | `eligibility.global_filters` |
+| route, property_matching | none |
+
+### 12.6 Writing a filter: one condition, known keys only
+
+A person filter takes only `attribute`, `description` and one condition. The
+condition sets how values compare:
+
+| Condition        | Passes a person whose value… |
+|------------------|------------------------------|
+| `min` and/or `max` | is a number, or text that reads as one, within the inclusive bounds (§12.7) |
+| `values: [...]`  | equals one of the listed values (§12.2) |
+| `present: true`  | is anything (not absent, `None`, NaN or blank text) |
+
+Each mistake below is now a problem found before the build. Findings name the
+filter by position, e.g. `eligibility.global_filters[2]`.
+
+**Every filter states a condition.** A filter with only an `attribute` used to pass
+everyone (or, on some paths, everyone with a value). To keep people who have the
+attribute, say so:
+
+```yaml
+before:  - attribute: properties.workplace_sgu
+           type: categorical
+after:   - attribute: properties.workplace_sgu
+           present: true
+```
+
+```text
+eligibility.global_filters[2]: states no condition; give min/max, values, or present: true
+```
+
+`present` takes only `true`. To apply no filter, remove the filter.
+
+**No `type`.** The condition sets the type, so `type:` is a problem, even when it
+agrees with the condition. Before, `type` decided which keys were read, and a filter
+whose `type` disagreed with its condition (or defaulted to `numerical` beside
+`values`) silently passed everyone. Delete the line:
+
+```yaml
+before:  - attribute: age
+           type: numerical
+           min: 18
+after:   - attribute: age
+           min: 18
+```
+
+```text
+eligibility.global_filters[1].type: remove it; the condition sets how values compare
+```
+
+A filter with both `min`/`max` and `values` is a problem: it compares numbers or
+matches values, not both.
+
+**`values` only.** The single-value `value:` key is gone. Write a one-item list:
+
+```yaml
+before:  - attribute: residence.type
+           value: household
+after:   - attribute: residence.type
+           values: [household]
+```
+
+```text
+eligibility.global_filters[1].value: no longer read; write values: [household]
+```
+
+`values: []` passes nobody, so it is a problem too.
+
+**A blank bound is a problem.** `max:` with nothing after it, or `max: null`, used to
+mean "no upper bound". It is now a problem; remove the key for no bound:
+
+```yaml
+before:  - attribute: age
+           min: 18
+           max:
+after:   - attribute: age
+           min: 18
+```
+
+```text
+eligibility.global_filters[1].max: left blank; give a value, or remove the key for no bound
+```
+
+A blank `values:` is reported the same way.
+
+**Unknown keys.** Any other key (`operator`, a misspelt `mni`) used to be ignored
+silently. It is now a problem, with the closest known key as a hint:
+
+```yaml
+before:  - attribute: age
+           mni: 18
+after:   - attribute: age
+           min: 18
+```
+
+```text
+eligibility.global_filters[1].mni: not a known key; did you mean min?
+```
+
+Unknown keys are checked first, and a filter with one is not checked further, so a
+leftover `type:` beside a valid condition gives one finding, not two.
+
+These rules cover every distributor person filter: `global_filters`, priority group
+`filters` and special-case `filters`. Attribute assignment filters
+(`configs/*/attributes/`) and match `attributes` keep their own `type` key.
+
+### 12.7 Text values in `min`/`max` filters
+
+Values read from CSV, such as `properties.` columns, often arrive as text. A
+`min`/`max` filter now reads them the same way in every distributor and for any
+number of people:
+
+| Person's value | Under `min`/`max` |
+|----------------|-------------------|
+| a number, or text that reads as one (`"25"`, `" 17.5 "`, `"1e3"`) | compared as that number |
+| blank text (`""`, spaces only) | no value: fails (§12.1) |
+| other text (`"unknown"`, `"NA"`) or `true`/`false` | fails |
+
+Blank text is no value for every filter, so it also fails `values` and
+`present: true` filters.
+
+When a step starts, it logs one warning per attribute where people have a value
+that is not a number, with the count and one example. The step then runs; those
+people fail the filter:
+
+```text
+WARNING …/distributors/school_distributor.yaml: 3 people have a value for 'properties.score' that is not a number, e.g. 'unknown' (read by eligibility.global_filters as min/max); they fail those filters
+```
+
+Before, text in a `min`/`max` filter stopped the step part-way through, or for
+large groups (over 1000 people) passed number-like text and stopped on anything
+else, so the same data could pass, fail or stop depending on group size. Blank
+text passed `present: true`.
+
+## 13. Paths: relative to the file they are written in
+
+The rule is being applied key by key; this section grows as it reaches more keys.
+
+### 13.1 Roots
+
+A relative `data_root`, `config_root` or `output_root` is relative to the world
+config's folder, not the folder you run from. `output_root` now defaults to
+`output/` next to the world config (was `output/` in the working folder). The
+shipped 2021 configs set `data_root: ../../data` and `output_root: ../../output`,
+so the build reads and writes the same places as before, from any folder.
+
+Using `${data_root}` with `data_root` unset, or an unknown `${name}`, is a problem
+at the key that uses it:
+
+```text
+geography.data_dir: uses ${data_root}, but data_root is not set; set it in the world config
+venues.config_file: uses ${dataroot}, not a known root; give one of ${config_root}, ${data_root}, ${output_root}
+```
+
+### 13.2 Config files
+
+`venues.config_file`, `households.config_file`, `households.rules_file` and
+`serialization.config_file` are relative to the file they are written in. They are
+no longer looked for in the working folder or under the block's `data_dir`:
+
+```yaml
+# configs/1911/config.yaml
+venues:
+  config_file: "venues_config.yaml"        # was "configs/1911/venues_config.yaml"
+```
+
+A missing file names the full path tried:
+
+```text
+before:  venues.config_file: not found; tried a, b
+after:   venues.config_file: not found: /home/me/MAY/configs/1911/venues_config.yaml
+```
+
+### 13.3 `data_dir` and data files
+
+`data_dir` is relative to the file it is written in. Data files (`hierarchy_file`,
+`coord_files`, `filter.file`, population files, households `data_file`, venue
+`filename`) are relative to `data_dir`. Without `data_dir` they are relative to
+the file they are written in: the world config, or for venue `filename`s the
+venue config file. There are no longer default `data_dir`s (`data/geography`,
+`data/population`, `data/venues`), and households `data_dir` is optional.
+
+```yaml
+# configs/1911/config.yaml
+geography:
+  data_dir: "../../1911_data/geography"    # was "1911_data/geography"
+```
+
+`geography.filter.file` is a data file: it is no longer looked for in the working
+folder first.
+
+```text
+before:  geography.filter.file: not found; tried codes.txt, data/codes.txt
+after:   geography.filter.file: not found: /home/me/MAY/data/geography/codes.txt
+```
+
+### 13.4 Step configs and step data files
+
+A timeline step's `config:` is relative to the world config; the residence
+allocation strategy is no longer looked for under `households.data_dir`. Step data
+files (route `legs_table`, probability `file_path`, participation `data_file`,
+allocation strategy `mixture.file`) are relative to the step config they are written in. They are no longer looked for in
+the working folder, nor three folders above the step config.
+
+```yaml
+# configs/1911/config.yaml
+timeline:
+  steps:
+    - type: distributor
+      config: "school_distributor_1911.yaml"   # was "configs/1911/school_distributor_1911.yaml"
+```
+
+```text
+before:  legs_table: not found: data/legs.csv
+after:   legs_table: not found: /home/me/MAY/configs/2021/distributors/data/legs.csv
+```
+
+### 13.5 Attribute data files and household same-category sources
+
+An attribute config's `data_sources.<name>.files[].path` is relative to that
+attribute config; it is no longer looked for in the working folder. It must be one
+path naming a file: a folder or a list is a problem.
+
+A relationship rules file's `same_category_source.csv_path` (or each entry of
+`same_category_sources`) is relative to the rules file. Preflight now checks it: a
+missing file is a problem, where the build used to log a warning and skip the source.
+
+```text
+before:  same_category_source[sex] csv_path missing or not found: [...]; skipped   (build log)
+after:   households.rules_file (households/rules.yaml): same_category_source.csv_path: not found: /home/me/MAY/configs/2021/households/data/same_sex.csv
+```
+
+### 13.6 Romantic relationships paths
+
+The world config's `romantic_relationships.config` is relative to the world config.
+In that file, `data_sources.demographic_distribution.path` and
+`data_sources.geo_distribution.path` are relative to the romantic file. Preflight now
+checks them: a missing file is reported by `--preflight-only`, before the build. The
+demographic path must be one path; a list is a problem.

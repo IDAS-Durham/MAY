@@ -3,7 +3,7 @@ import numpy as np
 from typing import Dict, List, Any, Optional
 from collections import defaultdict
 
-from .assignment_config import AttributeAssignmentConfig
+from .assignment_config import AttributeAssignmentConfig, AttributeAssignmentError
 from .data_sources import DataSourceManager
 from .strategies import create_strategy
 from may.utils.attribute_access import get_attribute
@@ -11,17 +11,10 @@ from may.utils.attribute_access import get_attribute
 logger = logging.getLogger("may.attribute_assignment.assigner")
 
 
-class AttributeAssignmentError(Exception):
-    """Raised when assignment can't complete on the given data/config. Mirrors
-    PopulationError/VenueError/HouseholdError: every eligible person is assigned
-    on complete data, or the build fails loud. A person left unassigned for any
-    reason (strategy failure, unclassifiable residence, no matching role, no
-    value) aborts the run."""
-
-
 def assign_attributes(
     venue_manager,
-    config_path: str,
+    people,
+    config: AttributeAssignmentConfig,
     geo_units: Optional[set] = None,
     geo_units_by_level: Optional[Dict[str, set]] = None,
 ) -> Dict[str, Any]:
@@ -30,7 +23,10 @@ def assign_attributes(
 
     Args:
         venue_manager: VenueManager with households and venues
-        config_path: Path to YAML configuration file
+        people: The world's population, each person once. Person-level stages
+            assign to these; collecting venue members would count a person once
+            per venue they belong to (household, school, classroom, ...).
+        config: The built attribute assignment config
         geo_units: Optional set of geo unit codes to preload data for
         geo_units_by_level: The same names split by hierarchy level. Sources that
             declare the level their values live at match against one level only.
@@ -38,9 +34,6 @@ def assign_attributes(
     Returns:
         Assignment statistics dictionary
     """
-    # Load configuration
-    config = AttributeAssignmentConfig.from_yaml(config_path)
-
     # Initialize data manager
     data_manager = DataSourceManager(config)
 
@@ -55,12 +48,12 @@ def assign_attributes(
             data_manager.load_all()
     except (FileNotFoundError, RuntimeError, ValueError, KeyError) as e:
         raise AttributeAssignmentError(
-            f"could not load data sources for '{config_path}': {e}"
+            f"could not load data sources for '{config.config_path}': {e}"
         ) from e
 
     # Create assigner and run
     assigner = AttributeAssigner(config, data_manager)
-    stats = assigner.assign_all(venue_manager)
+    stats = assigner.assign_all(venue_manager, people)
 
     return stats
 
@@ -186,12 +179,13 @@ class AttributeAssigner:
 
         return self._strategy_cache[config_key]
 
-    def assign_all(self, venue_manager) -> Dict[str, Any]:
+    def assign_all(self, venue_manager, people) -> Dict[str, Any]:
         """
         Assign attribute based on assignment level (household or person).
 
         Args:
-            venue_manager: VenueManager with households and people
+            venue_manager: VenueManager with households and other residences
+            people: The world's population, each person once
 
         Returns:
             Dictionary with assignment statistics
@@ -202,9 +196,9 @@ class AttributeAssigner:
 
         # Branch based on assignment level
         if self.config.assignment_level == "person":
-            self._assign_all_people(venue_manager)
+            self._assign_all_people(people)
         elif self.config.assignment_level == "person_by_residence":
-            self._assign_all_residences(venue_manager)
+            self._assign_all_residences(venue_manager, people)
         else:
             raise ValueError(
                 f"Unknown assignment_level: '{self.config.assignment_level}'. "
@@ -228,14 +222,15 @@ class AttributeAssigner:
 
         return self.stats
 
-    def _assign_all_residences(self, venue_manager):
+    def _assign_all_residences(self, venue_manager, people):
         """Assign attributes at residence level (households and communal establishments)."""
         # Get all venues
         all_venues = venue_manager.get_all_venues_list()
         logger.info(f"Found {len(all_venues)} total venues")
 
-        # Count total people across ALL venues for accurate statistics
-        total_people_in_simulation = sum(venue.size() for venue in all_venues)
+        # The population, not a sum of venue sizes: a person in a household and
+        # a school would count twice.
+        total_people_in_simulation = len(people)
 
         # Get the residence venue types assigned by household structure
         # (defaults to ["household"]); other residences use venue_assignment_rules.
@@ -452,15 +447,16 @@ class AttributeAssigner:
 
         return True
 
-    def _assign_all_people(self, venue_manager):
+    def _assign_all_people(self, people):
         """
         Assign attributes at person level.
 
+        Args:
+            people: The world's population, each person once. Not gathered from
+                venue members: a pupil is a member of their household, school and
+                classroom, and would be drawn once per membership.
         """
-        # Get all people from venue manager
-        all_people = []
-        for venue in venue_manager.get_all_venues_list():
-            all_people.extend(venue.get_all_members())
+        all_people = list(people)
 
         logger.info(f"Found {len(all_people)} total people")
         logger.info("")

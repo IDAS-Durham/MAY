@@ -79,11 +79,9 @@ eligibility:
   require_unassigned: false
   global_filters:
     - attribute: "age"
-      type: "numerical"
       min: 18
       max: 120
     - attribute: "residence.type"
-      type: "categorical"
       values: ["household", "student_dorms"]
 ```
 

@@ -17,7 +17,8 @@
 # (world_state.h5, london_xlgu.h5, world_msm_hubs.h5) so this run will not
 # overwrite them.
 
-data_root: data
+data_root: ../../data
+output_root: ../../output
 
 geography:
   data_dir: "${data_root}/geography"

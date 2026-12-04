@@ -19,16 +19,26 @@ Example use cases:
 
 import logging
 import numpy as np
-import pandas as pd
 from typing import Dict, List, Optional
 from may.utils.attribute_access import get_attribute
 from may.utils.age_bands import parse_age_band
 
-from .base_distributor import BaseDistributor
+from .base_distributor import BaseDistributor, each
 from may.population import Subset
-from may.utils import path_resolver as pr
+from may.preflight.config_reader import FAILED, all_or_failed
+from may.utils.stacked_input import StackedInputError, load_stacked_csv
+from may.venue_distributor._attribute_check import (
+    filter_paths,
+    numerical_filter_paths,
+    warn_about_attributes_nobody_has,
+    warn_about_non_numeric_values,
+)
 
 logger = logging.getLogger(__name__)
+
+# `allocation.strategy` applies only with `consider_by: geo_unit`.
+GEO_UNIT_STRATEGIES = ("random", "closest_balanced")
+PARTICIPATION_MATCH_TYPES = ("exact", "age_range", "numerical_range")
 
 def _parse_numerical_band(label):
     """Parse a numerical band such as "1.5-3.0". None if unparseable."""
@@ -53,30 +63,120 @@ class MultiVenueDistributor(BaseDistributor):
     - Distance-based venue selection with spatial indexing
     """
 
-    def __init__(self, config_path: str = None, config_dict: dict = None):
+    CONSIDER_BY = ("count", "geo_unit")
+
+    @classmethod
+    def parse(cls, reader, context):
+        settings = super().parse(reader, context)
+        activity_map_key = reader.name("activity_map_key", give="the activity map key to fill")
+        venue_types = reader.names("venue_types", give="a list of the venue types to assign")
+        if venue_types == []:
+            reader.problem("is empty; list the venue types to assign", at="venue_types")
+            venue_types = FAILED
+        subset_key = reader.name("subset_key", default="default", give="the venue subset people join")
+        # Checked in the shared parse; read raw here so a bad value is reported once.
+        consider_by = reader.section("venue_selection", default={}).value("consider_by", "count")
+        allocation = reader.section("allocation", default={})
+        strategy = allocation.value("strategy")
+        if consider_by == "geo_unit" and strategy is not FAILED and strategy not in GEO_UNIT_STRATEGIES:
+            allocation.problem(
+                f"consider_by 'geo_unit' needs a strategy, one of {list(GEO_UNIT_STRATEGIES)}; got {strategy!r}",
+                at="strategy",
+            )
+        elif consider_by == "count" and strategy not in (None, FAILED):
+            allocation.problem(
+                "applies only when venue_selection.consider_by is 'geo_unit'; remove it or change consider_by",
+                at="strategy",
+            )
+        type_configs = reader.entries("venue_type_config", default={})
+        overrides = {}
+        for venue_type, type_config in ({} if type_configs is FAILED else type_configs).items():
+            if venue_types is not FAILED and venue_type not in venue_types:
+                type_config.problem(f"{venue_type!r} is not in venue_types, so this config is never used")
+                continue
+            participation_filter = None
+            if "participation_filter" in type_config.keys():
+                participation_filter = cls._parse_participation_filter(type_config.section("participation_filter"))
+            overrides[venue_type] = dict(
+                count=type_config.whole_number("count", default=None, give="the number of venues to assign"),
+                participation_filter=participation_filter,
+            )
+        if settings is FAILED or allocation.failed or type_configs is FAILED or venue_types is FAILED:
+            return FAILED
+        venue_type_config = {
+            venue_type: cls._resolve_venue_type_config(
+                overrides.get(venue_type, {}), settings["venue_selection"]["count"]
+            )
+            for venue_type in venue_types
+        }
+        return all_or_failed({
+            **settings,
+            "selection_strategy": strategy,
+            "activity_map_key": activity_map_key,
+            "subset_key": subset_key,
+            "venue_types": tuple(venue_types),
+            "venue_type_config": all_or_failed(venue_type_config),
+        })
+
+    @staticmethod
+    def _resolve_venue_type_config(override, default_count):
+        """One venue type's config: its count (the shared count unless overridden) and participation filter."""
+        count = override.get("count")
+        return all_or_failed(dict(
+            count=default_count if count is None else count,
+            participation_filter=override.get("participation_filter"),
+        ))
+
+    @staticmethod
+    def _parse_participation_filter(participation_filter):
+        """The participation filter with every key present; its CSV exists (not opened), its rows
+        match known ways and a probability column is named."""
+        data_files = participation_filter.data_file(
+            "data_file", participation_filter.folder, give="the participation CSV path"
+        )
+        probability_column = participation_filter.section("probability_column", default=None)
+        if probability_column is None or probability_column.failed or not (
+            "column_template" in probability_column.keys() or "column_name" in probability_column.keys()
+        ):
+            participation_filter.problem("needs 'column_template' or 'column_name'", at="probability_column")
+            probability = FAILED
+        else:
+            probability = all_or_failed(dict(
+                column_template=probability_column.text(
+                    "column_template", default=None, give="the column name pattern, e.g. 'pct_{value}'"
+                ),
+                column_name=probability_column.name("column_name", default=None, give="the probability column"),
+                person_attribute=probability_column.name(
+                    "person_attribute", default=None, give="the person attribute that picks the column"
+                ),
+            ))
+        row_filters = all_or_failed(tuple(
+            all_or_failed(dict(
+                csv_column=row_filter.name("csv_column", give="the CSV column to match"),
+                person_attribute=row_filter.name("person_attribute", give="the person attribute to match"),
+                match_type=row_filter.one_of("match_type", PARTICIPATION_MATCH_TYPES, default="exact"),
+            ))
+            for row_filter in each(participation_filter.items("row_filters", default=None))
+        ))
+        return all_or_failed(dict(data_file=data_files, probability_column=probability, row_filters=row_filters))
+
+    def __init__(self, config: Dict, config_path=None):
         """
-        Initialize MultiVenueDistributor from YAML configuration.
+        Initialise MultiVenueDistributor from its resolved config; reads no file.
 
         Args:
-            config_path: Path to distributor YAML file
-            config_dict: Dictionary config (alternative to file)
+            config: The resolved config, see `parse`
+            config_path: Where the config file was found
         """
-        super().__init__(config_file=config_path, config_dict=config_dict)
+        super().__init__(config, config_path)
 
-        # Extract configuration
-        self.activity_map_key = self.config.get("activity_map_key")
-        self.subset_key = self.config.get("subset_key", "default")
-        self.venue_types = self.config.get("venue_types", [])
-
-        # Validation
-        if not self.activity_map_key:
-            raise ValueError("activity_map_key must be specified in configuration")
-        if not self.venue_types:
-            raise ValueError("venue_types must be specified in configuration")
+        self.activity_map_key = config["activity_map_key"]
+        self.subset_key = config["subset_key"]
+        self.venue_types = config["venue_types"]
 
         # Venue selection config
-        venue_selection = self.config.get("venue_selection", {})
-        self.default_venue_count = venue_selection.get("count", 5)
+        venue_selection = config["venue_selection"]
+        self.default_venue_count = venue_selection["count"]
 
         # How the candidate pool is defined:
         #   'count'    — the N venues nearest the geo unit's coordinates. Every
@@ -84,58 +184,31 @@ class MultiVenueDistributor(BaseDistributor):
         #                them receive the same N.
         #   'geo_unit' — every venue of that type in the unit, from which each
         #                person draws their own set of `count`.
-        self.consider_by = venue_selection.get("consider_by", "count")
-        if self.consider_by not in ("count", "geo_unit"):
-            raise ValueError(
-                "MultiVenueDistributor: "
-                f"venue_selection.consider_by must be 'count' or 'geo_unit', "
-                f"got {self.consider_by!r}."
-            )
+        self.consider_by = venue_selection["consider_by"]
 
-        self.selection_strategy = self.config.get("allocation", {}).get("strategy")
-        if self.consider_by == "geo_unit":
-            if self.selection_strategy not in ("random", "closest_balanced"):
-                raise ValueError(
-                    "MultiVenueDistributor: "
-                    f"venue_selection.consider_by 'geo_unit' requires "
-                    f"allocation.strategy 'random' (uniform over the unit's venues) "
-                    f"or 'closest_balanced' (weighted by inverse distance from the "
-                    f"unit's coordinates); got {self.selection_strategy!r}."
-                )
-        elif self.selection_strategy is not None:
-            raise ValueError(
-                "MultiVenueDistributor: "
-                f"allocation.strategy applies only when venue_selection.consider_by "
-                f"is 'geo_unit'; got strategy {self.selection_strategy!r} with "
-                f"consider_by {self.consider_by!r}."
-            )
+        self.selection_strategy = config["selection_strategy"]
 
-        # Per-venue-type configuration
-        self.venue_type_config = self.config.get("venue_type_config", {})
+        # Per-venue-type configuration, one entry for each of venue_types
+        self.venue_type_config = config["venue_type_config"]
 
         # Load participation data for venue types that have it
         self.participation_data = (
             {}
         )  # venue_type -> {data, row_filters, probability_column}
         for venue_type, type_config in self.venue_type_config.items():
-            if "participation_filter" in type_config:
+            if type_config["participation_filter"] is not None:
                 self._load_participation_data(
                     venue_type, type_config["participation_filter"]
                 )
 
         # Eligibility config
-        eligibility = self.config.get("eligibility", {})
         self.min_age = None
         self.max_age = None
         # Extract age filters from global filters
-        global_filters = eligibility.get("global_filters", [])
-        for filter_rule in global_filters:
-            if (
-                filter_rule.get("attribute") == "age"
-                and filter_rule.get("type") == "numerical"
-            ):
-                self.min_age = filter_rule.get("min")
-                self.max_age = filter_rule.get("max")
+        for filter_rule in config["eligibility"]["global_filters"]:
+            if filter_rule["attribute"] == "age" and filter_rule["type"] == "numerical":
+                self.min_age = filter_rule["min"]
+                self.max_age = filter_rule["max"]
                 break
 
         logger.info("Initialized MultiVenueDistributor")
@@ -165,9 +238,7 @@ class MultiVenueDistributor(BaseDistributor):
 
     def _get_venue_count_for_type(self, venue_type: str) -> int:
         """Get the number of venues to assign for a specific type, including overrides."""
-        return self.venue_type_config.get(venue_type, {}).get(
-            "count", self.default_venue_count
-        )
+        return self.venue_type_config[venue_type]["count"]
 
     def _load_participation_data(self, venue_type: str, filter_config: Dict):
         """
@@ -177,22 +248,30 @@ class MultiVenueDistributor(BaseDistributor):
             venue_type: Type of venue
             filter_config: Participation filter configuration from YAML
         """
-        data_file = pr.resolve(filter_config.get("data_file", "")) or None
-        if not data_file:
-            logger.warning(
-                f"No data_file specified for {venue_type} participation filter"
-            )
-            return
-
+        row_filters = filter_config["row_filters"]
+        filter_columns = [filter_cfg["csv_column"] for filter_cfg in row_filters]
         try:
-            # Load CSV
-            df = pd.read_csv(data_file)
-            logger.info(
-                f"Loaded participation data for '{venue_type}': {len(df)} rows from {data_file}"
+            # Filter columns are read as text: lookup keys are compared as
+            # strings, and inferred dtypes can differ per file (a blank cell
+            # turns ints to floats), giving '18.0' where a person has '18'.
+            df = load_stacked_csv(
+                filter_config["data_file"],
+                label=f"participation data for '{venue_type}'",
+                key_column=filter_columns or None,
+                column_policy="strict",
+                dtype={column: str for column in filter_columns},
             )
-
-            row_filters = filter_config.get("row_filters", [])
-            prob_config = filter_config.get("probability_column", {})
+            # A blank key would be looked up as 'nan', and the duplicate-key
+            # check skips nulls, so blank rows would silently overwrite each
+            # other; no person can match one either.
+            blank_keys = df[filter_columns].isna().any(axis=1)
+            if blank_keys.any():
+                raise StackedInputError(
+                    f"participation data for '{venue_type}': {int(blank_keys.sum())} "
+                    f"row(s) leave a filter column {filter_columns} blank; give "
+                    f"every row a value."
+                )
+            prob_config = filter_config["probability_column"]
 
             # Build lookup index
             # Index structure: {(filter_val1, filter_val2, ...): {sex: prob}}
@@ -202,13 +281,12 @@ class MultiVenueDistributor(BaseDistributor):
                 # Extract filter keys from this row
                 filter_keys = []
                 for filter_cfg in row_filters:
-                    csv_column = filter_cfg.get("csv_column")
-                    value = row.get(csv_column)
+                    value = row.get(filter_cfg["csv_column"])
                     filter_keys.append(str(value))
 
                 # Build probability dict for this row
                 # If using column_template, we need all possible values
-                if "column_template" in prob_config:
+                if prob_config["column_template"] is not None:
                     # Extract all probability columns (e.g., pct_male, pct_female)
                     prob_dict = {}
                     template = prob_config["column_template"]
@@ -223,7 +301,7 @@ class MultiVenueDistributor(BaseDistributor):
 
                     lookup_index[tuple(filter_keys)] = prob_dict
 
-                elif "column_name" in prob_config:
+                else:
                     # Fixed column - single probability value
                     column_name = prob_config["column_name"]
                     lookup_index[tuple(filter_keys)] = float(row[column_name])
@@ -240,13 +318,17 @@ class MultiVenueDistributor(BaseDistributor):
                 "ranges": self._build_participation_ranges(lookup_index, row_filters),
             }
 
+        except StackedInputError:
+            # Stacking errors (a duplicate filter key, mismatched columns) are
+            # config mistakes, so they escape rather than fail closed.
+            raise
         except Exception as e:
             logger.error(f"Failed to load participation data for '{venue_type}': {e}")
             # Mark as failed so _should_allocate_venue_type returns False (fail-closed)
             self.participation_data[venue_type] = {
                 "lookup_index": {},
-                "row_filters": filter_config.get("row_filters", []),
-                "probability_column": filter_config.get("probability_column", {}),
+                "row_filters": filter_config["row_filters"],
+                "probability_column": filter_config["probability_column"],
                 "ranges": {},
             }
 
@@ -263,7 +345,7 @@ class MultiVenueDistributor(BaseDistributor):
         ranges = {}
 
         for filter_idx, filter_cfg in enumerate(row_filters):
-            match_type = filter_cfg.get("match_type", "exact")
+            match_type = filter_cfg["match_type"]
             if match_type == "age_range":
                 parse = parse_age_band
             elif match_type == "numerical_range":
@@ -314,8 +396,8 @@ class MultiVenueDistributor(BaseDistributor):
         # Build lookup key from person attributes
         lookup_keys = []
         for filter_idx, filter_cfg in enumerate(row_filters):
-            person_attr = filter_cfg.get("person_attribute")
-            match_type = filter_cfg.get("match_type", "exact")
+            person_attr = filter_cfg["person_attribute"]
+            match_type = filter_cfg["match_type"]
 
             # Get person attribute value
             person_value = get_attribute(person, person_attr)
@@ -350,7 +432,7 @@ class MultiVenueDistributor(BaseDistributor):
 
         if isinstance(prob_value, dict):
             # Template-based: select probability by person attribute
-            person_attr = prob_config.get("person_attribute")
+            person_attr = prob_config["person_attribute"]
             attr_value = get_attribute(person, person_attr)
             if attr_value is not None:
                 probability = prob_value.get(str(attr_value).lower())
@@ -364,6 +446,12 @@ class MultiVenueDistributor(BaseDistributor):
         # Probabilistic allocation
         return np.random.random() < probability
 
+    def person_attribute_reads(self):
+        return {"eligibility.global_filters": filter_paths(self.config["eligibility"]["global_filters"])}
+
+    def numerical_filter_reads(self):
+        return {"eligibility.global_filters": numerical_filter_paths(self.config["eligibility"]["global_filters"])}
+
     def allocate(self, world):
         """
         Main entry point: Allocate venues to people.
@@ -371,6 +459,8 @@ class MultiVenueDistributor(BaseDistributor):
         Args:
             world: World object containing people, venues, geography
         """
+        warn_about_attributes_nobody_has(self.person_attribute_reads(), self.config_path, world.people)
+        warn_about_non_numeric_values(self.numerical_filter_reads(), self.config_path, world.people)
         logger.info("Starting MultiVenueDistributor allocation")
         logger.info(f"Processing venue types: {self.venue_types}")
 

@@ -2,18 +2,35 @@ import math
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from scipy.spatial import cKDTree
 import logging
-from may.utils import path_resolver as pr
+from may.preflight.config_reader import FAILED
+from may.preflight.config_stage import ConfigError
 from may.utils.attribute_access import _compile_attribute, get_attribute
-from may.utils.yaml_loader import load_yaml
+
+from ._filtering import is_missing_value, numeric_filter_value
+from .distributor_settings import normalise_match_value, parse_distributor_settings
 
 logger = logging.getLogger(__name__)
 
-# Of those, the ones whose values are already integers and go into an array
-# without a categorical mapping.
-_INTEGER_SLOT_ATTRIBUTES = frozenset({"age", "residence.id"})
+
+def each(readers):
+    """The readers an `items` read gave: none when absent or failed."""
+    return [] if readers is None or readers is FAILED else readers
+
+
+def check_venue_type(reader, key, default=None):
+    """A venue type a distributor names: a name. Any name is accepted, since steps
+    (residence allocation, routes, child creators, ...) create venue types at runtime.
+    Required unless `default` is given."""
+    if default is None:
+        return reader.name(key, give="a venue type name")
+    return reader.name(key, default=default, give="a venue type name")
+
+
+class DistributorConfigError(ConfigError, ValueError):
+    """A distributor config cannot be built; the message lists every problem."""
 
 
 class BaseDistributor:
@@ -22,25 +39,21 @@ class BaseDistributor:
     for configuration, spatial queries, and geographic management.
     """
 
-    def __init__(self, config_file: str = None, config_dict: Dict = None):
+    # `venue_selection.consider_by` vocabulary; a type with a narrower one overrides it.
+    CONSIDER_BY = ("count", "distance", "geo_unit")
+
+    def __init__(self, config: Dict, config_path=None):
         """
-        Initialize BaseDistributor.
+        Initialise BaseDistributor from its parsed config; reads no file.
 
         Args:
-            config_file: Path to YAML config file
-            config_dict: Dictionary config (alternative to file)
+            config: The resolved config, see `parse`
+            config_path: Where the config file was found, for data paths written relative to it
         """
-        if config_file:
-            config_file = pr.resolve(str(config_file))
-            self.config = load_yaml(config_file)
-            self.config_path = Path(config_file)
-        elif config_dict:
-            self.config = config_dict
-            self.config_path = None
-        else:
-            raise ValueError("Must provide either config_file or config_dict")
+        self.config = config
+        self.config_path = Path(config_path) if config_path is not None else None
 
-        self.verbose = self.config.get("settings", {}).get("verbose", False)
+        self.verbose = config["run"]["verbose"]
 
         # Statistics and tracking
         self.stats = {}
@@ -48,12 +61,8 @@ class BaseDistributor:
 
         # Geographical level configuration. Required at the point of use, so
         # distributors that skip geo venue search (e.g. route) can leave it unset.
-        self.venue_geo_level = self.config.get("venue_selection", {}).get(
-            "venue_geo_level"
-        )
-        self.batch_geo_level = self.config.get("venue_selection", {}).get(
-            "batch_geo_level", self.venue_geo_level
-        )
+        self.venue_geo_level = config["venue_selection"]["venue_geo_level"]
+        self.batch_geo_level = config["venue_selection"]["batch_geo_level"]
 
         # Spatial indexing (supports multiple venue types)
         self.spatial_indices = {}  # venue_type -> cKDTree
@@ -63,30 +72,22 @@ class BaseDistributor:
         self.population_arrays = {}
         self.person_id_to_index = {}
         self.attribute_mappings = {}  # attr_name -> {value: int_index}
+        self.presence_masks = {}  # numerical attr_name -> bool array, True where a value is present
 
-    def _pre_process_filters(self, filters: List[Dict]) -> List[Dict]:
-        """Pre-process filters to avoid repeated path parsing."""
-        processed = []
-        for f in filters:
-            p_filter = f.copy()
-            attr_name = f.get("attribute")
-            if attr_name:
-                parts = attr_name.split(".")
-                p_filter["path_parts"] = parts
-                p_filter["is_nested"] = len(parts) > 1
-                p_filter["is_residence"] = parts[0] == "residence"
-                if p_filter["is_residence"]:
-                    p_filter["residence_parts"] = parts[1:]
-            else:
-                p_filter["is_nested"] = False
-            processed.append(p_filter)
-        return processed
+    @classmethod
+    def parse(cls, reader, context):
+        """The shared sections' settings, problems recorded through `reader`; subclasses
+        extend with their own schema. Each section the constructor reads with `.get` must be a mapping."""
+        return parse_distributor_settings(reader, context, cls.CONSIDER_BY)
+
+    def person_attribute_reads(self) -> Dict[str, Tuple[str, ...]]:
+        """YAML section → the person attribute paths this distributor reads from it by name;
+        none unless a type reads some."""
+        return {}
 
     def _get_person_location(self, person) -> Optional[Tuple[float, float]]:
         """Get a person's coordinates from the configured location source."""
-        source = self.config.get("venue_selection", {}).get(
-            "locate_person_by", "geographical_unit.coordinates"
-        )
+        source = self.config["venue_selection"]["locate_person_by"]
         location = get_attribute(person, source, nested_properties=False)
         if source.startswith("properties.") and isinstance(location, str):
             world = getattr(self, "world", None)
@@ -174,10 +175,7 @@ class BaseDistributor:
         if target_level is None:
             target_level = self._require_venue_geo_level()
 
-        # Get the locate_person_by config (default to 'geographical_unit')
-        loc_source = self.config.get("venue_selection", {}).get(
-            "locate_person_by", "geographical_unit"
-        )
+        loc_source = self.config["venue_selection"]["locate_person_by"]
 
         person_geo_unit = None
 
@@ -278,186 +276,95 @@ class BaseDistributor:
 
         return closest_venues
 
-    def _build_population_arrays(
-        self, people: List, attributes: Optional[List[str]] = None, **kwargs
-    ):
-        """
-        Extract key attributes into NumPy arrays for vectorized filtering.
-        Dynamically builds mappings for categorical attributes.
+    def _build_population_arrays(self, people: List, filters: Sequence[Dict]):
+        """Read each filter path once per person into a NumPy array for vectorised filtering.
 
-        Args:
-            people: List of Person objects
-            attributes: Optional list of attribute names to vectorize (e.g., ['age', 'sex', 'residence.type'])
-        """
-        n = len(people)
-        if n == 0:
-            return
-
-        # Default attributes that are always vectorized if available
-        attrs_to_vectorize = set(["age", "sex"])
-        if attributes:
-            attrs_to_vectorize.update(attributes)
-
+        Paths resolve as `person_matches_filters` resolves them. A numerical path is a float
+        array, NaN for no value or a value that is not a number (`numeric_filter_value`), with a
+        presence mask so `present` filters still keep non-numeric text; a categorical path holds
+        codes, 0 for no value. A path read only by `present` filters is categorical; `present`
+        filters fit whichever array the path has. A path read both numerically and categorically gets no array, so its filters take
+        the scalar path."""
         self.population_arrays = {
-            "indices": np.arange(n, dtype=np.int32),
+            "indices": np.arange(len(people), dtype=np.int32),
             "people": np.array(people, dtype=object),
         }
-        self.person_id_to_index = {person.id: i for i, person in enumerate(people)}
+        self.person_id_to_index = {person.id: index for index, person in enumerate(people)}
         self.attribute_mappings = {}
+        self.presence_masks = {}
 
-        numerical_attrs = set(kwargs.get("numerical_attributes", []))
+        types_by_path = {}
+        for filter_rule in filters:
+            types_by_path.setdefault(filter_rule["attribute"], set()).add(filter_rule["type"])
 
-        # Each attribute is resolved once per person. The values feed both the
-        # categorical mapping and the array, so a second walk is not needed.
-        for attr in attrs_to_vectorize:
-            getter = _compile_attribute(attr, False)
-            if attr == "age":
-                values = [
-                    get_attribute(p, attr, 0, nested_properties=False) for p in people
+        for path, rule_types in types_by_path.items():
+            rule_types = (rule_types - {"present"}) or {"categorical"}
+            if len(rule_types) > 1:
+                continue
+            getter = _compile_attribute(path)
+            values = [getter(person) for person in people]
+            if rule_types == {"numerical"}:
+                missing = [is_missing_value(value) for value in values]
+                self.presence_masks[path] = ~np.array(missing, dtype=bool)
+                numbers = [
+                    None if is_value_missing else numeric_filter_value(value)
+                    for value, is_value_missing in zip(values, missing)
                 ]
-            elif attr == "residence.id":
-                values = [
-                    get_attribute(
-                        get_attribute(p, "residence"), "id", -1, nested_properties=False
-                    )
-                    for p in people
-                ]
-            else:
-                values = [getter(p) for p in people]
-
-            if attr in _INTEGER_SLOT_ATTRIBUTES:
-                self.population_arrays[attr] = np.array(values, dtype=np.int32)
-            elif attr in numerical_attrs:
-                self.population_arrays[attr] = np.array(
-                    [self._safe_int(v) for v in values], dtype=np.int32
+                self.population_arrays[path] = np.array(
+                    [np.nan if number is None else number for number in numbers], dtype=float
                 )
             else:
-                # Index 0 is reserved for missing values, so mapping starts at 1
-                present = {
-                    v
-                    for v in values
-                    if v is not None
-                    and not (isinstance(v, (float, np.floating)) and np.isnan(v))
+                # Code 0 is no value, so codes start at 1. Values the same once normalised share a code.
+                normalised = [
+                    None if is_missing_value(value) else normalise_match_value(value, case_sensitive=True)
+                    for value in values
+                ]
+                mapping = {
+                    value: code
+                    for code, value in enumerate(sorted({value for value in normalised if value is not None}), start=1)
                 }
-                mapping = {val: i + 1 for i, val in enumerate(sorted(present))}
-                self.attribute_mappings[attr] = mapping
-                self.population_arrays[attr] = np.array(
-                    [mapping.get(v, 0) for v in values], dtype=np.int32
+                self.attribute_mappings[path] = mapping
+                self.population_arrays[path] = np.array(
+                    [mapping.get(value, 0) for value in normalised], dtype=np.int32
                 )
 
-    def _normalize_value(self, val: Any) -> str:
-        """
-        Normalize value to a clean string for matching.
-        Handles float-to-string conversion issues (e.g., 787.0 -> "787").
-        """
-        if val is None or val == "":
-            return ""
-
-        # If it's a float that's actually an integer, convert to int string
-        if isinstance(val, (float, np.floating)):
-            if val.is_integer():
-                return str(int(val))
-            return str(val)
-
-        # If it's already a string that looks like a whole number float, clean it
-        s_val = str(val).strip()
-        if s_val.endswith(".0"):
-            return s_val[:-2]
-
-        return s_val
-
-    def _safe_int(self, val: Any) -> int:
-        """Safe conversion to integer, handling None, empty strings, and NaN."""
-        if val is None or val == "":
-            return 0
-        try:
-            # Handle numpy types and floats (including NaN)
-            f_val = float(val)
-            if np.isnan(f_val):
-                return 0
-            return int(f_val)
-        except (ValueError, TypeError, OverflowError):
-            return 0
-
-    def _can_vectorize_filters(self, filters: List[Dict]) -> bool:
-        """Check if all filters in the list are supported by the current vectorized arrays."""
+    def _can_vectorize_filters(self, filters: Tuple[Dict, ...]) -> bool:
+        """True when every filter's path has an array of the filter's type."""
         if not self.population_arrays:
             return False
-
-        for rule in filters:
-            attr = rule.get("attribute")
-            if attr not in self.population_arrays:
-                return False
-        return True
+        return all(
+            rule["attribute"] in self.population_arrays
+            and (
+                rule["type"] == "present"
+                or (rule["attribute"] in self.attribute_mappings) == (rule["type"] == "categorical")
+            )
+            for rule in filters
+        )
 
     def _apply_filters_vectorized(
-        self, indices: np.ndarray, filters: List[Dict]
+        self, indices: np.ndarray, filters: Tuple[Dict, ...]
     ) -> np.ndarray:
-        """Apply filters using vectorized boolean masks and dynamic mappings."""
-        if len(indices) == 0:
-            return indices
-
+        """The `indices` of people who pass every filter; a person with no value fails."""
         mask = np.ones(len(indices), dtype=bool)
-
         for rule in filters:
-            attr = rule.get("attribute")
-            if attr not in self.population_arrays:
-                continue
-
-            current_vals = self.population_arrays[attr][indices]
-
-            filter_type = rule.get("type", "numerical")
-            if filter_type == "numerical":
-                min_val, max_val = rule.get("min"), rule.get("max")
-                if min_val is not None:
-                    mask &= current_vals >= min_val
-                if max_val is not None:
-                    mask &= current_vals <= max_val
+            current_values = self.population_arrays[rule["attribute"]][indices]
+            if rule["type"] == "numerical":
+                # NaN fails every comparison, so people with no value drop out here.
+                mask &= ~np.isnan(current_values)
+                if rule["min"] is not None:
+                    mask &= current_values >= rule["min"]
+                if rule["max"] is not None:
+                    mask &= current_values <= rule["max"]
+            elif rule["attribute"] not in self.attribute_mappings:
+                # A `present` filter on a numerical array: text that is not a number is still a value.
+                mask &= self.presence_masks[rule["attribute"]][indices]
             else:
-                # Categorical filter using dynamic mapping
-                mapping = self.attribute_mappings.get(attr, {})
-
-                # Single value filter
-                val = rule.get("value")
-                if val is not None:
-                    # Try direct lookup, then normalized lookup
-                    target_code = mapping.get(val)
-                    if target_code is None:
-                        # Normalize both search value and mapping keys if needed
-                        norm_val = self._normalize_value(val)
-                        for m_val, m_code in mapping.items():
-                            if self._normalize_value(m_val) == norm_val:
-                                target_code = m_code
-                                break
-
-                    if target_code is not None:
-                        mask &= current_vals == target_code
-                    else:
-                        mask &= False
-
-                # Multi-value filter
-                vals = rule.get("values", [])
-                if vals:
-                    allowed_codes = []
-                    for v in vals:
-                        code = mapping.get(v)
-                        if code is None:
-                            norm_v = self._normalize_value(v)
-                            for m_val, m_code in mapping.items():
-                                if self._normalize_value(m_val) == norm_v:
-                                    code = m_code
-                                    break
-                        if code is not None:
-                            allowed_codes.append(code)
-
-                    if allowed_codes:
-                        val_mask = np.zeros(len(indices), dtype=bool)
-                        for code in allowed_codes:
-                            val_mask |= current_vals == code
-                        mask &= val_mask
-                    else:
-                        mask &= False
-
+                mask &= current_values != 0
+                if rule["type"] == "present":
+                    continue
+                mapping = self.attribute_mappings[rule["attribute"]]
+                keys = {normalise_match_value(value, case_sensitive=True) for value in rule["values"]}
+                mask &= np.isin(current_values, [mapping[key] for key in keys if key in mapping])
         return indices[mask]
 
     def _increment_venue_count(self, venue):
@@ -469,36 +376,33 @@ class BaseDistributor:
 
     def _get_venue_capacity(self, venue) -> int:
         """Get the total capacity of a venue from configuration or default attributes."""
+        allocation = self.config["allocation"]
         # fixed_capacity overrides everything
-        allocation_config = self.config.get("allocation", {})
-        fixed = allocation_config.get("fixed_capacity")
-        if fixed is not None:
-            return fixed
+        if allocation["fixed_capacity"] is not None:
+            return allocation["fixed_capacity"]
 
         # Check for specific capacity column in venue object (attributes or properties)
-        col = allocation_config.get("capacity_column")
+        column = allocation["capacity_column"]
         capacity = None
 
-        if col:
-            if hasattr(venue, col):
-                capacity = getattr(venue, col)
-            elif hasattr(venue, "properties") and col in venue.properties:
-                capacity = venue.properties[col]
+        if column:
+            if hasattr(venue, column):
+                capacity = getattr(venue, column)
+            elif hasattr(venue, "properties") and column in venue.properties:
+                capacity = venue.properties[column]
 
         # Handle missing capacity based on config
-        capacity_handling = allocation_config.get("capacity_handling", {})
+        capacity_handling = allocation["capacity_handling"]
         if capacity is None or pd.isna(capacity):
-            if_missing = capacity_handling.get("if_missing", "ignore")
-            if if_missing == "ignore":
+            if capacity_handling["if_missing"] == "ignore":
                 return 1_000_000  # Effective unlimited
-            elif if_missing == "default":
-                return capacity_handling.get("default_capacity", 1000)
+            elif capacity_handling["if_missing"] == "default":
+                return capacity_handling["default_capacity"]
             return 0
 
         # Handle zero capacity based on config
         if int(capacity) == 0:
-            if_zero = capacity_handling.get("if_zero", "skip")
-            if if_zero == "ignore":
+            if capacity_handling["if_zero"] == "ignore":
                 return 1_000_000  # Effective unlimited
             return 0
 
@@ -515,16 +419,15 @@ class BaseDistributor:
         capacity = self._get_venue_capacity(venue)
         return max(0, capacity - current)
 
-    def _filter_venues_by_capacity(self, venues: List) -> List:
-        """Filter venues that still have remaining capacity."""
-        allocation_config = self.config.get("allocation", {})
+    def _filter_venues_by_capacity(self, venues: List, allocation=None) -> List:
+        """Venues that still have remaining capacity under `allocation`, by default the distributor's own."""
+        allocation = allocation or self.config["allocation"]
 
         # Check if capacity tracking is actually enabled
-        if not allocation_config.get("track_capacity", True):
+        if not allocation["track_capacity"]:
             return venues
 
-        when_full = allocation_config.get("when_full", "exclude")
-        if when_full == "overflow":
+        if allocation["when_full"] == "overflow":
             return venues
 
         available = []
