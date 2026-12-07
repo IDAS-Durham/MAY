@@ -16,6 +16,7 @@ from may.population.person import Person
 from may.residence.venue_allocator import _get_eligible_people
 from may.venue_distributor.base_distributor import BaseDistributor
 from may.venue_distributor.venue_distributor import VenueDistributor
+from tests.test_unit.may.venue_distributor.distributor_checks import build_distributor
 
 
 def _person(age=30, sex="m", **properties):
@@ -45,7 +46,7 @@ class _World:
 
 
 def _distributor(required):
-    return VenueDistributor(config_dict={
+    return build_distributor({
         "venue_type": "company",
         "activity_map_key": "primary_activity",
         "validation": {"required_person_attributes": required},
@@ -125,7 +126,7 @@ def test_venue_filtering_without_prefetched_attributes(rel):
     could resolve anything. Resolution now happens in `_get_person_attr`, which reads
     through the canonical accessor.
     """
-    d = VenueDistributor(config_dict=yaml.safe_load(open(rel)))
+    d = build_distributor(yaml.safe_load(open(rel)))
 
     assert d.allocation.filter_venues_by_person(
         _person(work_sector="G"), [], person_attrs=None
@@ -136,7 +137,8 @@ def test_person_location_uses_configured_source():
     home = SimpleNamespace(coordinates=(1.0, 2.0))
     workplace = SimpleNamespace(coordinates=(3.0, 4.0))
     person = _person(geographical_unit=home, workplace_mgu="WORK")
-    distributor = BaseDistributor(config_dict={
+    distributor = build_distributor({
+        "venue_type": "company",
         "venue_selection": {"locate_person_by": "properties.workplace_mgu"},
     })
     distributor.world = SimpleNamespace(

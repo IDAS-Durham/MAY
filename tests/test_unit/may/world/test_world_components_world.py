@@ -1,10 +1,12 @@
 import pytest
 from may.world import World
+from tests.test_unit.may.config_contexts import geography_context
 from may.geography import Geography
 from may.population.population import PopulationManager
 from may.geography.venue_manager import VenueManager
 from may.residence.household_distributor import HouseholdDistributor
 from may.population.person import Person
+from tests.test_unit.may.residence.household_checks import build_household_distributor
 
 @pytest.fixture
 def geography():
@@ -14,8 +16,11 @@ def geography():
 
 @pytest.fixture
 def venue_manager(geography):
-    vm = VenueManager(geography, data_dir="tests/test_data/micro_world/venues")
-    vm.load_from_yaml_config("test_venues_config.yaml")
+    vm = VenueManager.from_config(
+        {"data_dir": "tests/test_data/micro_world/venues", "config_file": "tests/test_data/micro_world/venues/test_venues_config.yaml"},
+        geography_context(levels=geography.levels),
+        geography=geography,
+    )
     return vm
 
 @pytest.fixture
@@ -26,12 +31,15 @@ def population_manager(geography):
 
 @pytest.fixture
 def household_distributor(geography, population_manager, venue_manager):
-    distributor = HouseholdDistributor(
+    distributor = build_household_distributor(
+        {
+            "data_dir": "tests/test_data/micro_world/households",
+            "config_file": "tests/test_data/micro_world/households/test_households_config.yaml",
+            "data_file": "households.csv",
+        },
         geography=geography,
         population=population_manager,
         venue_manager=venue_manager,
-        data_dir="tests/test_data/micro_world/households",
-        config_file="test_households_config.yaml"
     )
     distributor.load_household_data("households.csv")
     return distributor

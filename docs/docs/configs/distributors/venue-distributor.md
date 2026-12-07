@@ -75,11 +75,9 @@ eligibility:
   require_unassigned: true
   global_filters:
     - attribute: "age"
-      type: "numerical"
       min: 5
       max: 19
     - attribute: "residence.type"
-      type: "categorical"
       values: ["household", "boarding_school"]
   exclude:
     households:
@@ -103,7 +101,6 @@ eligibility:
         search_limits: [20, 70]
         filters:
           - attribute: "age"
-            type: "numerical"
             min: 5
             max: 17
         probability_config:
@@ -119,11 +116,11 @@ eligibility:
 
 `require_unassigned` — when `true`, skips anyone who already has `activity_map_key` assigned.
 
-`global_filters` apply to all phases. Each filter has an `attribute` path, a `type` (`"numerical"` or `"categorical"`), and type-specific bounds (`min`/`max`) or allowed `values`. Filters are checked in order; list more restrictive filters first for efficiency. Attribute paths may traverse nested objects using dot notation (e.g. `residence.type`, `properties.workplace_sgu`).
+`global_filters` apply to all phases. Each filter has an `attribute` path and one condition: bounds (`min`/`max`), allowed `values`, or `present: true`. The condition sets how values compare; there is no `type` key (see `USER_GUIDE.md` §12.6). Filters are checked in order; list more restrictive filters first for efficiency. Attribute paths may traverse nested objects using dot notation (e.g. `residence.type`, `properties.workplace_sgu`).
 
 `exclude.households.original_pattern` removes agents from households whose `original_pattern` property matches the given string.
 
-`attributes` matches agent properties against venue CSV columns. Each entry names a `venue_column` and a `matching_rules` dict mapping CSV values to lists of valid agent values. Missing categorical venue values use the engine's fixed `Mixed` fallback; missing numerical bound columns impose no constraint.
+`attributes` matches agent properties against venue CSV columns. Each categorical entry must name a `venue_column` and gives a `matching_rules` dict mapping CSV values to lists of valid agent values. A blank or absent venue value, or an agent with no value, is matched as `""`; a venue value with no rule takes nobody. Missing numerical bound columns impose no constraint.
 
 `priority_allocation.groups` are processed in `priority` order before normal allocation. `allow_overflow: true` permits the group to exceed venue capacity whilst still respecting `attributes` constraints. `search_limits` is a list of candidate counts tried in sequence (e.g. `[20, 70]` — try 20 closest, then 70). `probability_config` optionally samples agents stochastically: `type: "file"` loads a CSV, matching rows by `lookup_column` against the agent attribute named by `lookup_attribute`, and reads allocation probability from `probability_column`; `default` is used when the agent's geo unit is not found in the file. `priority_order: "age_desc"` processes older agents first within each group.
 

@@ -8,11 +8,11 @@ This module handles:
 - Handling census data obfuscation through composition demotion
 """
 
-import os
 import logging
 import math
 import numpy as np
-from typing import Dict, List, Tuple, Optional, Set
+from dataclasses import dataclass
+from typing import Any, Dict, List, Tuple, Optional, Set
 from itertools import islice
 from collections import defaultdict
 
@@ -21,9 +21,10 @@ from may.geography.venue import Venue
 from may.geography.venue_manager import VenueManager
 from may.population.person import Person
 from may.population.population import PopulationManager
-from may.utils.yaml_loader import load_yaml
+from may.preflight.config_reader import FAILED, ConfigReader
 from may.residence.relationship_rules import RelationshipRulesValidator
 from may.utils import path_resolver as pr
+from may.utils.stacked_input import COLUMN_POLICIES
 from may.residence.models import Category
 from may.residence.composition_pattern import CompositionPattern
 from may.utils.attribute_access import get_attribute
@@ -35,6 +36,132 @@ logger = logging.getLogger("household")
 class HouseholdError(Exception):
     """Raised when household configuration or data is missing/invalid. Mirrors
     VenueError/PopulationError: the engine works on complete data or fails loudly."""
+
+
+CATEGORY_NOUNS = {
+    "name": "a category name",
+    "symbol": "a category symbol",
+    "attribute": "the person attribute the category reads",
+}
+DEFAULT_COLUMN_POLICY = "strict"
+CATEGORY_TYPES = ("numerical", "categorical")
+
+
+@dataclass(frozen=True)
+class HouseholdConfig:
+    """A checked `households` block: resolved paths and the parsed household config.
+
+    ``rules_path`` and ``rules`` (the rules mapping, same-category ``csv_path`` lists
+    absolute) are ``None`` when `rules_file` is unset or empty (relationship rules
+    disabled). ``data_file`` is the list of absolute paths, each checked to exist.
+    """
+
+    data_dir: str
+    config_path: str
+    config: Dict[str, Any]
+    rules_path: Optional[str]
+    rules: Optional[Dict[str, Any]]
+    data_file: List[str]
+    column_policy: str
+
+
+def parse_households(reader: ConfigReader, context) -> HouseholdConfig:
+    """The `households` block at `reader` and its YAML files; `FAILED` when any of it has
+    a problem. Every file is required: defaulting one would point every scenario at one
+    scenario's layout. Without `data_dir`, data files are relative to the world config.
+    Loads no household data."""
+    problems_before = reader.problem_count
+    data_dir = reader.data_dir(give="the households data directory")
+
+    config_reader = reader.config_file("config_file", give="a path to the household config YAML")
+    if not config_reader.failed:
+        _check_household_config(config_reader)
+
+    rules_path = None
+    rules = None
+    rules_reader = reader.config_file(
+        "rules_file", default=None, give="a path to the relationship rules YAML",
+        allow_empty=True,
+    )
+    if rules_reader is None:
+        reader.warning("not set; relationship rules disabled", at="rules_file")
+    elif not rules_reader.failed and not rules_reader.keys():
+        # Every rule commented out means no rules.
+        reader.warning(f"{rules_reader.found_path} is empty; relationship rules disabled", at="rules_file")
+    elif not rules_reader.failed:
+        rules_path = rules_reader.found_path
+        rules = rules_reader.value()
+        _check_same_category_paths(rules_reader)
+
+    # A failed data_dir (its own problem) leaves only the shape to check.
+    data_paths = reader.data_file(
+        "data_file", data_dir, give="a path or a list of paths to household CSVs"
+    )
+    column_policy = reader.one_of("column_policy", COLUMN_POLICIES, default=DEFAULT_COLUMN_POLICY)
+
+    if reader.problem_count > problems_before:
+        return FAILED
+    return HouseholdConfig(
+        data_dir=data_dir,
+        config_path=config_reader.found_path,
+        config=config_reader.value(),
+        rules_path=rules_path,
+        rules=rules,
+        data_file=data_paths,
+        column_policy=column_policy,
+    )
+
+
+def _check_same_category_paths(rules_reader: ConfigReader) -> None:
+    """Each same-category source's `csv_path`, relative to the rules file, written back
+    found for the build. Only the paths are checked here."""
+    sources = rules_reader.items("same_category_sources", default=None)
+    if sources is None:
+        single = rules_reader.section("same_category_source", default=None)
+        sources = None if single is None else [single]
+    for source in [] if sources is None or sources is FAILED else sources:
+        if source.failed:
+            continue
+        paths = source.data_file("csv_path", source.folder, give="a CSV path or a list of them")
+        if paths is not FAILED:
+            source.value()["csv_path"] = paths
+
+
+def _check_household_config(reader: ConfigReader) -> None:
+    """Structure of the household config file at `reader`."""
+    category_readers = reader.items("categories", give="a list of categories")
+    category_names = FAILED
+    if category_readers is not FAILED:
+        category_names = []
+        for category in category_readers:
+            name = category.name("name", give=CATEGORY_NOUNS["name"])
+            category.name("symbol", give=CATEGORY_NOUNS["symbol"])
+            category.name("attribute", give=CATEGORY_NOUNS["attribute"])
+            category_type = category.one_of("type", CATEGORY_TYPES, give="numerical or categorical")
+            if category_type is not FAILED:
+                category.section(category_type, default={})
+            if name is not FAILED:
+                category_names.append(name)
+    _check_demotion(reader, category_names)
+
+
+def _check_demotion(reader: ConfigReader, category_names) -> None:
+    """`category_names` FAILED: the categories are unreadable, so priority names go unchecked."""
+    demotion = reader.section("demotion", give="a mapping of demotion rules")
+    demotion.true_or_false("enabled", give="true or false")
+    demotion.whole_number("max_attempts", give="a whole number of demotion attempts")
+    demotion.whole_number("min_household_size", give="a whole number of people")
+    # A blank `priority:` (every entry commented out) means no priorities.
+    if demotion.failed or demotion.value("priority") is None:
+        return
+    priority = demotion.numbers_by_name("priority")
+    if priority is FAILED or category_names is FAILED:
+        return
+    for name in priority:
+        if name not in category_names:
+            demotion.warning(
+                f"not a category; ignored. Categories: {category_names}", at=f"priority.{name}"
+            )
 
 
 class HouseholdDistributor:
@@ -53,41 +180,24 @@ class HouseholdDistributor:
         geography: Geography,
         population: PopulationManager,
         venue_manager: VenueManager,
-        data_dir,
-        config_file,
-        rules_file: Optional[str] = None,
+        household_config: HouseholdConfig,
     ):
         """
-        Initialize the household distributor.
+        Initialise the household distributor.
 
         Args:
             geography: Geography object with loaded geographical units
             population: PopulationManager with generated population
-            data_dir: Directory containing household data files
-            config_file: Path to YAML configuration file (relative to data_dir)
-            rules_file: Path to relationship_rules.yaml. When None (i.e. the
-                world config did not set `households.rules_file`), relationship
-                rules are disabled.
+            venue_manager: VenueManager holding the world's venues
+            household_config: Checked `households` block, from `parse_households`.
+                Relationship rules are disabled when its ``rules_path`` is None.
         """
         self.geography = geography
         self.population = population
         self.venue_manager = venue_manager
-        self.data_dir = data_dir
-
-        # Load configuration
-        # Try relative to current working directory first, then relative to data_dir
-        config_file = pr.resolve(config_file)
-        if os.path.isabs(config_file) or os.path.exists(config_file):
-            config_path = config_file
-        else:
-            config_path = os.path.join(data_dir, config_file)
-
-        try:
-            self.config = load_yaml(config_path)
-        except FileNotFoundError:
-            raise HouseholdError(f"Household config file not found: {config_path}")
-        if not self.config:
-            raise HouseholdError(f"Empty household config file: {config_path}")
+        self.household_config = household_config
+        self.data_dir = household_config.data_dir
+        self.config = household_config.config
 
         # Parse categories from config
         self.categories = self._parse_categories()
@@ -121,29 +231,15 @@ class HouseholdDistributor:
         self._households_by_geo_unit = None
         self._households_by_pattern = None
 
-        # Initialize relationship rules validator. The path must come from the
-        # world config's `households.rules_file`. If unset, the validator is
-        # constructed with an empty path and disables itself.
-        if rules_file:
-            rules_file = pr.resolve(rules_file)
-            if os.path.isabs(rules_file) or os.path.exists(rules_file):
-                rules_config_path = rules_file
-            else:
-                rules_config_path = os.path.join(data_dir, rules_file)
-        else:
-            logger.warning(
-                "households.rules_file is not set; relationship rules disabled"
-            )
-            rules_config_path = ""
-
         self.relationship_rules = RelationshipRulesValidator(
             categories=self.categories,
-            config_file=rules_config_path,
+            config=household_config.rules,
             geography=self.geography,
         )
 
         # Pre-calculate demotion fallback priority
-        priority_config = self.config.get("demotion", {}).get("priority", {})
+        # An absent or blank `priority:` means no priorities, as in preflight.
+        priority_config = self.config["demotion"].get("priority") or {}
         priority_order = []
         for cat_idx, cat in enumerate(self.categories):
             priority = priority_config.get(cat.name, 999)
@@ -194,24 +290,24 @@ class HouseholdDistributor:
         Load household composition data from CSV.
 
         Args:
-            filename: Filename or list of filenames in data_dir. The first
+            filename: Path or list of paths; relative ones join data_dir. The first
                 column is the geo unit key; the rest are composition patterns.
             column_policy: "strict" requires all files to share one pattern
                 vocabulary; "union_zero_fill" lets sources with different
                 vocabularies stack, reading an absent pattern as zero
                 households of that shape for that source's geo units.
         """
-        from may.utils.stacked_input import as_path_list, load_stacked_csv
+        from may.utils.stacked_input import load_stacked_csv
 
-        filepaths = [
-            os.path.join(self.data_dir, p)
-            for p in as_path_list(filename, "households.data_file")
-        ]
-        logger.info(f"Loading household data from {filepaths}")
-
-        # Reset state up-front so a second call starts from a clean slate
-        # (parallel with load_demographics_from_csv).
+        # Reset state up-front so a second call starts from a clean slate, even
+        # one that fails (parallel with load_demographics_from_csv).
         self.household_counts_by_geo_unit = {}
+
+        try:
+            filepaths = pr.data_file_paths(filename, self.data_dir, "households.data_file")
+        except (pr.DataFileSpecError, pr.DataFileNotFoundError) as error:
+            raise HouseholdError(f"households.data_file: {error}") from error
+        logger.info(f"Loading household data from {filepaths}")
 
         # Get the smallest geographical level from the loaded geography
         # to filter household data to only relevant geo units
@@ -1666,7 +1762,7 @@ class HouseholdDistributor:
                     return None
 
                 # Validate the new pattern against demotion validation rules
-                validation_rules = self.config.get("demotion", {}).get(
+                validation_rules = self.config["demotion"].get(
                     "validation_rules", []
                 )
                 if validation_rules and not new_pattern.validate_against_rules(

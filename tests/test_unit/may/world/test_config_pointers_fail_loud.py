@@ -13,9 +13,16 @@ import pathlib
 
 import pytest
 
-from may.timeline import require_config_path
+from may.utils.path_resolver import require_config_path
+from may.residence.allocation_strategy import AllocationStrategy
 from may.residence.household_distributor import HouseholdError
-from may.world import setup_households
+from tests.test_unit.may.config_contexts import geography_context
+
+
+def build_residence(households):
+    """The residence step built from a world config holding `households`."""
+    context = geography_context(world_config={"households": households})
+    return AllocationStrategy.from_config("strategy.yaml", context, key_path="timeline.steps[1].config")
 
 
 # --- #7: the relationship blocks --------------------------------------------------
@@ -43,7 +50,7 @@ def test_relationship_pipeline_entry_without_a_config_raises():
 # --- #21: the households pointer --------------------------------------------------
 
 
-@pytest.mark.parametrize("absent", ["data_dir", "config_file", "data_file"])
+@pytest.mark.parametrize("absent", ["config_file", "data_file"])
 def test_households_block_names_the_absent_key(absent):
     """
     The old message named `data/households/households.csv`, a path the config never
@@ -52,14 +59,13 @@ def test_households_block_names_the_absent_key(absent):
     households = {"data_dir": "d", "config_file": "c.yaml", "data_file": "h.csv"}
     households.pop(absent)
 
-    with pytest.raises(HouseholdError, match=absent):
-        setup_households(geo=None, population=None, venues=None,
-                         config={"households": households})
+    with pytest.raises(HouseholdError, match=f"households.{absent}: not set"):
+        build_residence(households)
 
 
 def test_the_message_does_not_invent_a_path():
     with pytest.raises(HouseholdError) as excinfo:
-        setup_households(geo=None, population=None, venues=None, config={"households": {}})
+        build_residence({})
 
     assert "data/households" not in str(excinfo.value)
     assert "households.csv" not in str(excinfo.value)

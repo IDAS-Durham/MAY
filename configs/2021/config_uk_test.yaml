@@ -25,7 +25,8 @@
 #
 # ~14.1K SGUs, about 5.9% of UK output areas.
 
-data_root: data
+data_root: ../../data
+output_root: ../../output
 
 # GEOGRAPHY
 

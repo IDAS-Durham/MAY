@@ -62,6 +62,8 @@ demotion:
 
 Demotion fires when a geo-unit lacks enough people in a given category to satisfy a household pattern. The engine relaxes the pattern step by step — reducing `>=N` bounds downward, then reducing exact counts — until either a viable pattern is found or `max_attempts` is exhausted. Patterns that would produce fewer than `min_household_size` members are discarded rather than demoted further.
 
+`demotion`, `enabled` (true/false), `max_attempts` and `min_household_size` (whole numbers) are required; preflight rejects the config if any is missing or blank. `priority` and `validation_rules` are optional; a blank `priority:` means no priorities.
+
 `priority` controls which category is relaxed first. Lower number means demoted first — `Kids` are relaxed before `Adults` because the engine prioritises preserving at least one supervising adult. `validation_rules` gate every demotion step: if a relaxed pattern would violate a rule (e.g. kids without an adult), that pattern is rejected and demotion continues. Any number of rules may be added; each rule specifies a `condition` and a `requirement` using the operators `>=`, `>`, `==`, `<=`, `<`.
 
 ---

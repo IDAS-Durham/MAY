@@ -16,9 +16,7 @@ special_cases:
 
       filters:
         - attribute: "age"
-          type: "numerical"
           min: 18
-          max: null
 
     # Allocation rule: Assign to closest university
     allocation_rule:
@@ -31,13 +29,11 @@ eligibility:
 
   global_filters:
     - attribute: "age"
-      type: "numerical"
       description: "Only consider people of university age (0-19 years)"
       min: 18
       max: 24
 
     - attribute: "residence.type"
-      type: "categorical"
       description: "Only allocate people living in households or student dorms"
       values: ["household", "student_dorms"]
 
@@ -72,12 +68,10 @@ eligibility:
 
         filters:
           - attribute: "age"
-            type: "numerical"
             min: 18
             max: 22
 
           - attribute: "residence.properties.original_pattern"
-            type: "categorical"
             description: "Only students from households with pattern '0 >=0 0 0'"
             values: ["0 >=0 0 0"]
 
@@ -108,7 +102,6 @@ eligibility:
 
         filters:
           - attribute: "age"
-            type: "numerical"
             min: 18
             max: 22
 
@@ -132,7 +125,6 @@ eligibility:
 
         filters:
           - attribute: "age"
-            type: "numerical"
             min: 23
             max: 24
 

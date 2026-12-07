@@ -11,7 +11,6 @@ import logging
 import pandas as pd
 from typing import Dict, List, Any, Optional, Tuple
 from pathlib import Path
-from may.utils import path_resolver as pr
 from may.utils.attribute_access import get_attribute
 
 logger = logging.getLogger("may.attribute_assignment.data_sources")
@@ -193,7 +192,7 @@ class GeoDistributionSource(DataSource):
         # key-disjoint across files.
         merged: Dict[str, Dict[str, float]] = {}
         for file_config in self._file_configs:
-            file_path = Path(pr.resolve(file_config["path"]))
+            file_path = Path(file_config["path"])
 
             # Load and process CSV
             if file_path.exists():
@@ -334,7 +333,7 @@ class DiversitySource(DataSource):
 
         merged: Dict[str, Dict[str, float]] = {}
         for file_config in self._file_configs:
-            file_path = Path(pr.resolve(file_config["path"]))
+            file_path = Path(file_config["path"])
 
             if file_path.exists():
                 try:
@@ -432,7 +431,7 @@ class PairProbabilitySource(DataSource):
 
         merged: Dict[str, Dict[str, Dict[str, float]]] = {}
         for file_config in self._file_configs:
-            file_path = Path(pr.resolve(file_config["path"]))
+            file_path = Path(file_config["path"])
 
             if file_path.exists():
                 try:
@@ -554,7 +553,7 @@ class MultiKeyLookupSource(DataSource):
 
         merged: Dict = {}
         for file_config in self._file_configs:
-            file_path = Path(pr.resolve(file_config["path"]))
+            file_path = Path(file_config["path"])
 
             if file_path.exists():
                 try:
@@ -802,7 +801,7 @@ class OriginDestinationMatrixSource(DataSource):
         # Merged across files on origin keys; origins must be file-disjoint.
         merged: Dict = {}
         for file_config in self._file_configs:
-            file_path = Path(pr.resolve(file_config["path"]))
+            file_path = Path(file_config["path"])
 
             if file_path.exists():
                 try:
@@ -1122,7 +1121,7 @@ class GUSamplerSource(DataSource):
         logger.info(f"Loading data for source '{self.name}'...")
 
         for file_config in self._file_configs:
-            file_path = Path(pr.resolve(file_config["path"]))
+            file_path = Path(file_config["path"])
 
             if file_path.exists():
                 try:

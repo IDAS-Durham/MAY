@@ -17,6 +17,7 @@ import pytest
 
 from may.geography import Geography, GeographicalUnit
 from may.residence.relationship_rules import RelationshipRulesValidator
+from may.utils.yaml_loader import load_yaml
 
 
 # Fixtures
@@ -59,30 +60,13 @@ def _write_yaml(tmp_path, body):
 
 class TestLoadConfig:
 
-    def test_missing_config_file_disables_rules(self, tmp_path, caplog):
-        """Production guards against a missing rules file by logging and
-        leaving the validator disabled — never crashing world creation."""
+    def test_no_config_disables_rules(self, caplog):
+        """No rules mapping (rules file unset or empty) leaves the validator disabled."""
         with caplog.at_level(logging.WARNING, logger='relationship_rules'):
-            v = RelationshipRulesValidator(
-                categories=[],
-                config_file=str(tmp_path / "does_not_exist.yaml"),
-            )
+            v = RelationshipRulesValidator(categories=[], config=None)
         assert v.enabled is False
         assert v.rules == []
-        assert any('not found' in r.message for r in caplog.records)
         assert any('disabled' in r.message for r in caplog.records)
-
-    def test_empty_yaml_yields_disabled_validator(self, tmp_path):
-        """An empty YAML body parses to None — must not crash, must leave
-        the validator disabled with no rules."""
-        path = _write_yaml(tmp_path, "")
-        v = RelationshipRulesValidator(categories=[], config_file=path)
-        # _load_config is only invoked when the file exists; an empty file
-        # produces config=None so the validator stays at its default
-        # (enabled=False, no rules). Any crash here would short-circuit the
-        # production world creation flow.
-        assert v.enabled is False
-        assert v.rules == []
 
     def test_rule_count_matches_yaml(self, tmp_path, caplog):
         """The 'Loaded N relationship rules' log line and self.rules length
@@ -107,7 +91,7 @@ rules:
     constraints: []
 """)
         with caplog.at_level(logging.INFO, logger='relationship_rules'):
-            v = RelationshipRulesValidator(categories=[], config_file=path)
+            v = RelationshipRulesValidator(categories=[], config=load_yaml(path))
         assert v.enabled is True
         assert [r.name for r in v.rules] == ['R1', 'R2', 'R3']
         assert any('Loaded 3 relationship rules' in r.message
@@ -119,7 +103,7 @@ enabled: true
 rules:
   - {name: "Adult pair", patterns: ["0 0 2 0"], roles: {a: {categories: [Adults], count: 2}}, selection_order: [a], constraints: []}
 """)
-        v = RelationshipRulesValidator(categories=[], config_file=path)
+        v = RelationshipRulesValidator(categories=[], config=load_yaml(path))
         assert v.get_rule_by_name('Adult pair') is not None
         assert v.get_rule_by_name('Nonexistent') is None
 
@@ -131,7 +115,7 @@ enabled: false
 rules:
   - {name: "R", roles: {a: {categories: [Kids], count: 1}}, selection_order: [a], constraints: []}
 """)
-        v = RelationshipRulesValidator(categories=[], config_file=path)
+        v = RelationshipRulesValidator(categories=[], config=load_yaml(path))
         assert v.enabled is False
         assert v.get_rule_by_name('R') is None
 
@@ -144,7 +128,7 @@ enabled: true
 rules:
   - {name: "R", patterns: ["1 0 0 0", ">=2 >=0 2 0"], roles: {a: {categories: [Kids], count: 1}}, selection_order: [a], constraints: []}
 """)
-        v = RelationshipRulesValidator(categories=[], config_file=path)
+        v = RelationshipRulesValidator(categories=[], config=load_yaml(path))
         rule = v.get_rule_by_name('R')
         assert rule is not None
         assert not hasattr(rule, 'patterns')
@@ -165,7 +149,7 @@ enabled: true
 rules: []
 same_category_source:
   attribute: {attribute}
-  csv_path: {csv_path}
+  csv_path: [{csv_path}]
   geo_code_column: {geo_code_column}
   geo_level: {geo_level}
   formula: {formula}
@@ -181,7 +165,7 @@ same_category_source:
         )
         with caplog.at_level(logging.INFO, logger='relationship_rules'):
             v = RelationshipRulesValidator(
-                categories=[], config_file=rules_path, geography=two_level_geo
+                categories=[], config=load_yaml(rules_path), geography=two_level_geo
             )
         # Table is keyed by area code at the configured level.
         assert 'sex' in v._same_category_sources
@@ -209,7 +193,7 @@ same_category_source:
         ))
         with pytest.raises(ValueError, match="not a configured geography level"):
             RelationshipRulesValidator(
-                categories=[], config_file=rules_path, geography=two_level_geo
+                categories=[], config=load_yaml(rules_path), geography=two_level_geo
             )
 
     def test_probabilities_clamped_to_unit_interval(self, two_level_geo, tmp_path):
@@ -223,7 +207,7 @@ same_category_source:
             'sex', str(csv), formula="[{column: a, weight: 1.0}]"
         ))
         v = RelationshipRulesValidator(
-            categories=[], config_file=rules_path, geography=two_level_geo
+            categories=[], config=load_yaml(rules_path), geography=two_level_geo
         )
         assert v._same_category_sources['sex']['by_code']['M_a'] == 1.0
         assert v._same_category_sources['sex']['by_code']['M_b'] == 0.0
@@ -239,36 +223,17 @@ same_category_source:
 enabled: true
 rules: []
 same_category_source:
-  csv_path: {csv}
+  csv_path: [{csv}]
   geo_code_column: geo_unit
   geo_level: MGU
   formula: [{{column: a, weight: 1.0}}]
 """)
         with caplog.at_level(logging.WARNING, logger='relationship_rules'):
             v = RelationshipRulesValidator(
-                categories=[], config_file=rules_path, geography=two_level_geo
+                categories=[], config=load_yaml(rules_path), geography=two_level_geo
             )
         assert v._same_category_sources == {}
         assert any("missing required 'attribute'" in r.message
-                   for r in caplog.records)
-
-    def test_missing_csv_path_skips_with_warning(self, two_level_geo, tmp_path, caplog):
-        rules_path = _write_yaml(tmp_path, """
-enabled: true
-rules: []
-same_category_source:
-  attribute: sex
-  csv_path: /path/that/does/not/exist.csv
-  geo_code_column: geo_unit
-  geo_level: MGU
-  formula: [{column: a, weight: 1.0}]
-""")
-        with caplog.at_level(logging.WARNING, logger='relationship_rules'):
-            v = RelationshipRulesValidator(
-                categories=[], config_file=rules_path, geography=two_level_geo
-            )
-        assert v._same_category_sources == {}
-        assert any('csv_path missing or not found' in r.message
                    for r in caplog.records)
 
     def test_empty_formula_skips_with_warning(self, two_level_geo, tmp_path, caplog):
@@ -279,14 +244,14 @@ enabled: true
 rules: []
 same_category_source:
   attribute: sex
-  csv_path: {csv}
+  csv_path: [{csv}]
   geo_code_column: geo_unit
   geo_level: MGU
   formula: []
 """)
         with caplog.at_level(logging.WARNING, logger='relationship_rules'):
             v = RelationshipRulesValidator(
-                categories=[], config_file=rules_path, geography=two_level_geo
+                categories=[], config=load_yaml(rules_path), geography=two_level_geo
             )
         assert v._same_category_sources == {}
         assert any('no formula' in r.message for r in caplog.records)
@@ -303,18 +268,18 @@ enabled: true
 rules: []
 same_category_sources:
   - attribute: sex
-    csv_path: {csv1}
+    csv_path: [{csv1}]
     geo_code_column: geo_unit
     geo_level: MGU
     formula: [{{column: a, weight: 1.0}}]
   - attribute: religion
-    csv_path: {csv2}
+    csv_path: [{csv2}]
     geo_code_column: geo_unit
     geo_level: MGU
     formula: [{{column: a, weight: 1.0}}]
 """)
         v = RelationshipRulesValidator(
-            categories=[], config_file=rules_path, geography=two_level_geo
+            categories=[], config=load_yaml(rules_path), geography=two_level_geo
         )
         assert set(v._same_category_sources.keys()) == {'sex', 'religion'}
         assert v._same_category_sources['sex']['by_code']['M_a'] == pytest.approx(0.3)
@@ -334,13 +299,13 @@ enabled: true
 rules: []
 same_category_source:
   attribute: sex
-  csv_path: {csv}
+  csv_path: [{csv}]
   geo_code_column: geo_unit
   geo_level: MGU
   formula: [{{column: a, weight: 1.0}}]
 """)
         return RelationshipRulesValidator(
-            categories=[], config_file=rules_path, geography=two_level_geo
+            categories=[], config=load_yaml(rules_path), geography=two_level_geo
         )
 
     def test_resolves_via_parent_level(self, validator_with_source):
@@ -389,12 +354,12 @@ enabled: true
 rules: []
 same_category_source:
   attribute: sex
-  csv_path: {csv}
+  csv_path: [{csv}]
   geo_code_column: geo_unit
   geo_level: MGU
   formula: [{{column: a, weight: 1.0}}]
 """)
         v = RelationshipRulesValidator(
-            categories=[], config_file=rules_path, geography=None
+            categories=[], config=load_yaml(rules_path), geography=None
         )
         assert v._resolve_same_category_prob('sex', 'M_a', default=0.05) == 0.05

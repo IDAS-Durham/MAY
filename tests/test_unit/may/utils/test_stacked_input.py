@@ -7,36 +7,12 @@ names the offending files, columns, or keys.
 import pandas as pd
 import pytest
 
-from may.utils.stacked_input import (
-    StackedInputError,
-    as_path_list,
-    load_stacked_csv,
-)
+from may.utils.stacked_input import StackedInputError, load_stacked_csv
 
 
 def _write(path, text):
     path.write_text(text)
     return str(path)
-
-
-class TestAsPathList:
-    def test_single_string_becomes_one_element_list(self):
-        assert as_path_list("a.csv", "x") == ["a.csv"]
-
-    def test_list_passes_through(self):
-        assert as_path_list(["a.csv", "b.csv"], "x") == ["a.csv", "b.csv"]
-
-    def test_empty_list_raises(self):
-        with pytest.raises(StackedInputError, match="empty"):
-            as_path_list([], "households.data_file")
-
-    def test_non_string_entry_raises(self):
-        with pytest.raises(StackedInputError, match="path string"):
-            as_path_list(["a.csv", 3], "x")
-
-    def test_non_path_value_raises(self):
-        with pytest.raises(StackedInputError, match="expected a path"):
-            as_path_list({"a": 1}, "x")
 
 
 class TestLoadStackedCsv:
@@ -274,3 +250,66 @@ class TestWholeFileTypeInference:
         p = _write(tmp_path / "a.csv", "geo_unit,x\nA,1\n")
         load_stacked_csv([p], label="t", key_column="geo_unit", engine="python")
         assert "low_memory" not in seen
+
+
+class TestMultiColumnKey:
+    """
+    A list key makes the row key the tuple of those columns. A tuple repeated
+    within one file or across files raises.
+    """
+
+    legs_header = "origin_mgu,dest_mgu,mode_class,leg_idx,x\n"
+
+    def test_distinct_tuples_stack(self, tmp_path):
+        p1 = _write(tmp_path / "a.csv", self.legs_header + "A,B,rail,0,1\n")
+        p2 = _write(tmp_path / "b.csv", self.legs_header + "A,B,rail,1,2\n")
+        df = load_stacked_csv(
+            [p1, p2], label="t",
+            key_column=["origin_mgu", "dest_mgu", "mode_class", "leg_idx"],
+        )
+        assert list(df["leg_idx"]) == [0, 1]
+
+    def test_shared_single_column_value_is_not_a_clash(self, tmp_path):
+        p1 = _write(tmp_path / "a.csv", "geo_unit,sex,x\nA,m,1\n")
+        p2 = _write(tmp_path / "b.csv", "geo_unit,sex,x\nA,f,2\n")
+        df = load_stacked_csv([p1, p2], label="t", key_column=["geo_unit", "sex"])
+        assert len(df) == 2
+
+    def test_duplicate_tuple_across_files_names_both(self, tmp_path):
+        p1 = _write(tmp_path / "a.csv", self.legs_header + "A,B,rail,0,1\n")
+        p2 = _write(tmp_path / "b.csv", self.legs_header + "A,B,rail,0,9\n")
+        with pytest.raises(StackedInputError, match="already appear") as exc:
+            load_stacked_csv(
+                [p1, p2], label="t",
+                key_column=["origin_mgu", "dest_mgu", "mode_class", "leg_idx"],
+            )
+        message = str(exc.value)
+        assert "a.csv" in message and "b.csv" in message
+        assert "origin_mgu" in message and "leg_idx" in message
+
+    def test_duplicate_tuple_within_file_raises(self, tmp_path):
+        p = _write(
+            tmp_path / "a.csv", self.legs_header + "A,B,rail,0,1\nA,B,rail,0,2\n"
+        )
+        with pytest.raises(StackedInputError, match="repeats") as exc:
+            load_stacked_csv(
+                [p], label="t",
+                key_column=["origin_mgu", "dest_mgu", "mode_class", "leg_idx"],
+            )
+        assert "a.csv" in str(exc.value)
+
+    def test_missing_key_column_raises_under_strict(self, tmp_path):
+        p1 = _write(tmp_path / "a.csv", "geo_unit,x\nA,1\n")
+        p2 = _write(tmp_path / "b.csv", "geo_unit,x\nB,2\n")
+        with pytest.raises(StackedInputError, match="sex"):
+            load_stacked_csv([p1, p2], label="t", key_column=["geo_unit", "sex"])
+
+    def test_missing_key_column_raises_under_union(self, tmp_path):
+        p1 = _write(tmp_path / "a.csv", "geo_unit,sex,x\nA,m,1\n")
+        p2 = _write(tmp_path / "b.csv", "geo_unit,x\nB,2\n")
+        with pytest.raises(StackedInputError, match="sex") as exc:
+            load_stacked_csv(
+                [p1, p2], label="t", key_column=["geo_unit", "sex"],
+                column_policy="union_zero_fill",
+            )
+        assert "b.csv" in str(exc.value)

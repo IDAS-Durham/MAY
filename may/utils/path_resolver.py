@@ -6,8 +6,9 @@ Call init() once at startup (after loading config.yaml). resolve() is a no-op
 until init() is called, so bare paths continue to work unchanged.
 """
 
+import os
 import re
-from typing import Optional
+from typing import List, Optional
 
 _resolver: Optional["PathResolver"] = None
 
@@ -40,3 +41,77 @@ def resolve(path: str) -> str:
     if _resolver is None:
         return path
     return _resolver.resolve(path)
+
+
+def require_config_path(owner, block, hint=""):
+    """Resolve a `config:` pointer, refusing to invent one that is not written.
+
+    A default here points every scenario at one scenario's file, and the loader then
+    reports a missing file the author never named."""
+    if not block.get("config"):
+        raise ValueError(f"{owner} must set `config:` to a YAML file{hint}.")
+    return resolve(block["config"])
+
+
+class DataFileSpecError(ValueError):
+    """A data-file setting is not a path or a non-empty list of paths."""
+
+
+class DataFileNotFoundError(FileNotFoundError):
+    """Data file(s) missing or naming a folder. Message omits the config key; caller adds it."""
+
+    def __init__(self, missing: List[str], folders: Optional[List[str]] = None):
+        self.missing = missing
+        self.folders = folders or []
+        parts = []
+        if self.missing:
+            parts.append(f"not found: {', '.join(self.missing)}")
+        if self.folders:
+            parts.append(f"a folder, not a file: {', '.join(self.folders)}")
+        super().__init__("; ".join(parts))
+
+
+def as_path_list(spec, label: str) -> List[str]:
+    """A path or list of paths as a list; `DataFileSpecError` naming `label` otherwise."""
+    if isinstance(spec, str):
+        spec = [spec]
+    elif isinstance(spec, (list, tuple)):
+        if not spec:
+            raise DataFileSpecError(f"{label}: the file list is empty.")
+    else:
+        raise DataFileSpecError(
+            f"{label}: expected a path or a list of paths, got "
+            f"{type(spec).__name__} ({spec!r})."
+        )
+    bad_entries = [path for path in spec if not isinstance(path, str) or not path]
+    if bad_entries:
+        raise DataFileSpecError(
+            f"{label}: every entry must be a non-empty path string; got {bad_entries!r}."
+        )
+    return list(spec)
+
+
+def data_file_paths(spec, data_dir: Optional[str], label: str) -> List[str]:
+    """Paths of the data files `spec` names: `${...}` resolved, relative ones under `data_dir`.
+
+    Absolute paths are kept as written; relative ones are made absolute. Raises `DataFileSpecError` on a bad shape and
+    `DataFileNotFoundError` listing every missing file and folder."""
+    if isinstance(spec, os.PathLike):
+        spec = os.fspath(spec)
+    data_dir = resolve(str(data_dir)) if data_dir else data_dir
+    paths = []
+    for path in as_path_list(spec, label):
+        path = resolve(path)
+        if not os.path.isabs(path):
+            path = os.path.abspath(os.path.join(data_dir or "", path))
+        paths.append(path)
+    check_data_files(paths)
+    return paths
+
+
+def check_data_files(paths: List[str]) -> None:
+    """`DataFileNotFoundError` listing every path that is missing or a folder."""
+    missing = [path for path in paths if not os.path.exists(path)]
+    folders = [path for path in paths if os.path.isdir(path)]
+    if missing or folders:
+        raise DataFileNotFoundError(missing, folders)

@@ -4,7 +4,8 @@ Load one logical table from one or more CSV files.
 Any config key that names a data file may name several; the files are stacked
 into a single table under a strict contract: every file must exist, all files
 must share one column set (unless a caller opts into zero-filled column
-union), and the key column must be unique within and across files. Violations
+union), and the key (one column or several) must be unique within and
+across files. Violations
 raise StackedInputError, so a multi-source load either works exactly like the
 equivalent single file or fails loudly.
 """
@@ -23,27 +24,6 @@ class StackedInputError(Exception):
     pass
 
 
-def as_path_list(spec, label):
-    """
-    Normalize a config value that may be a single path or a list of paths.
-    """
-    if isinstance(spec, str):
-        return [spec]
-    if isinstance(spec, (list, tuple)):
-        if not spec:
-            raise StackedInputError(f"{label}: the file list is empty.")
-        non_strings = [p for p in spec if not isinstance(p, str)]
-        if non_strings:
-            raise StackedInputError(
-                f"{label}: every entry must be a path string; got {non_strings!r}."
-            )
-        return list(spec)
-    raise StackedInputError(
-        f"{label}: expected a path or a list of paths, got "
-        f"{type(spec).__name__} ({spec!r})."
-    )
-
-
 def load_stacked_csv(
     paths, *, label, key_column=None, column_policy="strict", **read_csv_kwargs
 ):
@@ -53,9 +33,11 @@ def load_stacked_csv(
     Args:
         paths: List of file paths (already resolved). All must exist.
         label: Human-readable name of the input, used in error messages.
-        key_column: Column that must be unique across the stacked table.
-            A string names the column; 0 means "first column of the first
-            file". None skips the uniqueness check (rows have no natural key).
+        key_column: Column(s) whose values must be unique across the stacked
+            table. A string names one column; a list names several, and the
+            row key is the tuple of their values; 0 means "first column of the
+            first file". None skips the uniqueness check (rows have no natural
+            key).
         column_policy: "strict" means all files must have the same column set.
             "union_zero_fill" means columns are unioned and a column absent from
             a file is zero-filled for that file's rows, with a warning.
@@ -94,8 +76,14 @@ def load_stacked_csv(
     reference_path, reference_df = frames[0]
     reference_cols = list(reference_df.columns)
 
-    if key_column == 0:
-        key_column = reference_cols[0]
+    if key_column is None:
+        key_columns = None
+    elif isinstance(key_column, list):
+        key_columns = list(key_column)
+    elif key_column == 0:
+        key_columns = [reference_cols[0]]
+    else:
+        key_columns = [key_column]
 
     if column_policy == "strict":
         for path, df in frames[1:]:
@@ -118,11 +106,12 @@ def load_stacked_csv(
                 if col not in seen:
                     seen.add(col)
                     stacked_cols.append(col)
-        if key_column is not None:
+        if key_columns is not None:
             for path, df in frames:
-                if key_column not in df.columns:
+                absent_keys = [c for c in key_columns if c not in df.columns]
+                if absent_keys:
                     raise StackedInputError(
-                        f"{label}: key column {key_column!r} is missing from "
+                        f"{label}: key column(s) {absent_keys} missing from "
                         f"{path}; every file must carry the key."
                     )
         for path, df in frames:
@@ -143,8 +132,8 @@ def load_stacked_csv(
             df = df[stacked_cols]
         normalized.append((path, df))
 
-    if key_column is not None:
-        _check_key_uniqueness(normalized, key_column, label)
+    if key_columns is not None:
+        _check_key_uniqueness(normalized, key_columns, label)
 
     stacked = pd.concat([df for _, df in normalized], ignore_index=True)
     if len(normalized) > 1:
@@ -220,31 +209,44 @@ def _check_column_types(frames, stacked, label):
         )
 
 
-def _check_key_uniqueness(frames, key_column, label):
+def _check_key_uniqueness(frames, key_columns, label):
     """
-    Raise if any key value appears twice, naming the files involved.
-    Null keys are skipped; they are the caller's row-validity concern.
+    Raise if any key appears twice, naming the files involved. The key is the
+    value of the one key column, or the tuple of values for several. Rows with
+    a null in any key column are skipped; they are the caller's row-validity
+    concern.
     """
+    if len(key_columns) == 1:
+        key_description = f"column {key_columns[0]!r}"
+    else:
+        key_description = f"columns {key_columns}"
     first_seen = {}
     for path, df in frames:
-        if key_column not in df.columns:
+        absent_keys = [c for c in key_columns if c not in df.columns]
+        if absent_keys:
             raise StackedInputError(
-                f"{label}: key column {key_column!r} is missing from {path}; "
+                f"{label}: key column(s) {absent_keys} missing from {path}; "
                 f"found columns {list(df.columns)}."
             )
-        keys = df[key_column].dropna()
-        in_file_dupes = keys[keys.duplicated()].unique()
-        if len(in_file_dupes) > 0:
+        key_frame = df[key_columns].dropna()
+        repeated = key_frame[key_frame.duplicated()].drop_duplicates()
+        if len(key_columns) == 1:
+            keys = list(key_frame[key_columns[0]])
+            in_file_dupes = list(repeated[key_columns[0]])
+        else:
+            keys = list(key_frame.itertuples(index=False, name=None))
+            in_file_dupes = list(repeated.itertuples(index=False, name=None))
+        if in_file_dupes:
             raise StackedInputError(
-                f"{label}: {path} repeats {len(in_file_dupes)} key(s) in column "
-                f"{key_column!r}, e.g. {list(in_file_dupes[:5])}."
+                f"{label}: {path} repeats {len(in_file_dupes)} key(s) in "
+                f"{key_description}, e.g. {in_file_dupes[:5]}."
             )
-        clashes = [(k, first_seen[k]) for k in keys if k in first_seen]
+        clashes = [(key, first_seen[key]) for key in keys if key in first_seen]
         if clashes:
-            examples = [f"{k!r} (also in {other})" for k, other in clashes[:5]]
+            examples = [f"{key!r} (also in {other})" for key, other in clashes[:5]]
             raise StackedInputError(
-                f"{label}: {len(clashes)} key(s) in {path} already appear in "
-                f"another file: {examples}."
+                f"{label}: {len(clashes)} key(s) in {key_description} of {path} "
+                f"already appear in another file: {examples}."
             )
-        for k in keys:
-            first_seen[k] = path
+        for key in keys:
+            first_seen[key] = path

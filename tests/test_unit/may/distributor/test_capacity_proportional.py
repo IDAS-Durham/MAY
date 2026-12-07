@@ -16,6 +16,12 @@ from may.venue_distributor._allocation import (
     VenueAllocation,
     _multinomial_capacity_draw,
 )
+from tests.test_unit.may.venue_distributor.distributor_checks import (
+    DEFAULT_ELIGIBILITY,
+    DEFAULT_VENUE_SELECTION,
+    match_attribute,
+    venue_settings,
+)
 
 
 # Minimal real objects covering just the interface allocate_by_geo_unit touches.
@@ -64,8 +70,22 @@ class Matcher:
 
 
 class StubDistributor:
-    def __init__(self, geo, config):
-        self.config = config
+    def __init__(self, geo):
+        self.config = venue_settings(
+            venue_selection={
+                **DEFAULT_VENUE_SELECTION,
+                "venue_geo_level": "SGU",
+                "consider_by": "geo_unit",
+                "respect_capacity": True,
+            },
+            eligibility={**DEFAULT_ELIGIBILITY, "attributes": (match_attribute("age", "numerical"),)},
+            allocation_choices={
+                "strategy": "capacity_proportional",
+                "batch_by": "geo_unit",
+                "deprioritize_flag": None,
+                "enforce_no_empty_venues": False,
+            },
+        )
         self.verbose = False
         self.world = None
         self.batch_geo_level = "SGU"
@@ -99,12 +119,7 @@ class StubDistributor:
 
 
 def make_engine(venues, geo):
-    config = {
-        "eligibility": {"attributes": [{"name": "age"}]},
-        "allocation": {"strategy": "capacity_proportional"},
-        "venue_selection": {"consider_by": "geo_unit", "respect_capacity": True},
-    }
-    return VenueAllocation(StubDistributor(geo, config)), config
+    return VenueAllocation(StubDistributor(geo))
 
 
 def sorted_cohort(ages, per_age):
@@ -166,7 +181,7 @@ class TestCapacityProportionalAllocation:
         geo = Geo("MX01001")
         # Two roomy venues, one cohort spanning several ages and both sexes.
         venues = [Venue("A", geo, 400), Venue("B", geo, 400)]
-        engine, _ = make_engine(venues, geo)
+        engine = make_engine(venues, geo)
         people = sorted_cohort(ages=[15, 16, 17], per_age=50)  # 300 people, 6 blocks
 
         unallocated = engine.allocate_by_geo_unit(people, venues)
@@ -185,7 +200,7 @@ class TestCapacityProportionalAllocation:
         geo = Geo("MX01001")
         # Capacity (60+40=100) below demand (150): 50 must go unallocated.
         venues = [Venue("A", geo, 60), Venue("B", geo, 40)]
-        engine, _ = make_engine(venues, geo)
+        engine = make_engine(venues, geo)
         people = sorted_cohort(ages=[15, 16, 17], per_age=25)  # 150 people
 
         unallocated = engine.allocate_by_geo_unit(people, venues)

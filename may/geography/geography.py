@@ -1,11 +1,152 @@
 import logging
+from dataclasses import dataclass
+from typing import Dict, List, Optional
+
 from .geographical_unit import GeographicalUnit
-from may.utils.stacked_input import as_path_list, load_stacked_csv
+from may.preflight.config_reader import FAILED, ConfigReader
+from may.preflight.config_stage import ConfigError, ConfigStage
+from may.utils import path_resolver as pr
+from may.utils.stacked_input import StackedInputError, load_stacked_csv
+from may.utils.yaml_loader import unreadable_file_message
 
 logger = logging.getLogger("geography")
 
 
-class Geography:
+
+class GeographyError(Exception):
+    """Raised when the `geography` config block is invalid or its data cannot be loaded.
+    Mirrors HouseholdError."""
+
+
+class GeographyConfigError(ConfigError, GeographyError):
+    """The `geography` config block cannot be used; `.report` holds the findings."""
+
+
+def _code_text(value) -> str:
+    """A unit code as text, as written in the CSV: a whole float (6037.0, read so
+    because its column had a blank) is written 6037."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+@dataclass(frozen=True)
+class GeographyConfig:
+    """Parsed `geography` config block; read by `Geography.parse`.
+
+    Paths are `${...}`-resolved. `filters` is `{"level", "codes"}`, or `None` to load all."""
+
+    data_dir: str
+    levels: list
+    hierarchy_file: List[str]
+    coord_files: Dict[str, List[str]]
+    filters: Optional[dict]
+
+
+def check_geo_level(reader: ConfigReader, key, context):
+    """The geo level at `key`, when set, must be a name; a known one once the geography parsed.
+
+    Returns the level, `None` when absent, `FAILED` when it has a problem. Raises
+    `StageNotParsed` when the context has no geography: a caller's mistake."""
+    geography_config = context[Geography]
+    level = reader.name(key, default=None, give="a geo level name")
+    if level is None or level is FAILED or geography_config is None:
+        return level
+    if level not in geography_config.levels:
+        reader.problem(
+            f"unknown geo level {level!r}; expected one of {sorted(geography_config.levels)}", at=key
+        )
+        return FAILED
+    return level
+
+
+def _parse_levels(reader: ConfigReader):
+    """The level labels, or `FAILED` with a problem; checks needing levels then skip."""
+    noun = "a list of level names"
+    levels = reader.names("levels", give=noun)
+    if levels is FAILED:
+        return FAILED
+    if not levels:
+        reader.problem(f"must not be empty; give {noun}", at="levels")
+        return FAILED
+    duplicates = sorted({level for level in levels if levels.count(level) > 1})
+    if duplicates:
+        reader.problem(f"duplicate level names: {duplicates}", at="levels")
+        return FAILED
+    return levels
+
+
+def _level_text(level):
+    """A level as written in `coord_files`: a whole number is read as text."""
+    return str(level) if isinstance(level, int) and not isinstance(level, bool) else level
+
+
+def _parse_coord_files(reader: ConfigReader, levels, data_dir) -> dict:
+    """Paths per level; only levels listed are checked. A level absent has no coordinates."""
+    coord_reader = reader.section("coord_files", default={})
+    coord_paths = {}
+    written_levels = coord_reader.keys()
+    if written_levels is FAILED:
+        return FAILED
+    for written_level in written_levels:
+        level = _level_text(written_level)
+        if levels is not FAILED and level not in levels:
+            coord_reader.problem(f"not a configured level; levels are {levels}", at=written_level)
+            continue
+        coord_paths[level] = coord_reader.data_file(
+            written_level, data_dir, give="a path or a list of paths"
+        )
+    return coord_paths
+
+
+def _parse_filter(reader: ConfigReader, levels, data_dir) -> Optional[dict]:
+    """`{"level", "codes"}`, or `None` to load all units (with any warning why)."""
+    filter_reader = reader.section("filter", default=None)
+    if filter_reader is None or filter_reader.failed:
+        return None
+    level = filter_reader.name("level", default=None, give="a level name")
+    if isinstance(level, str) and levels is not FAILED and level not in levels:
+        filter_reader.problem(f"{level!r} is not a configured level; levels are {levels}", at="level")
+    inline_codes = filter_reader.names("codes", default=None, give="a list of unit codes")
+    codes_file = filter_reader.name("file", default=None, give="a path")
+    if isinstance(codes_file, str) and isinstance(inline_codes, list) and inline_codes:
+        filter_reader.warning("ignored; filter.file is set", at="codes")
+    if codes_file is FAILED:
+        codes = FAILED
+    elif codes_file is not None:
+        codes = _read_filter_file(filter_reader, data_dir)
+    elif inline_codes is not None:
+        codes = inline_codes
+    else:
+        codes = []
+    if level is FAILED or codes is FAILED:
+        return None
+    if level is None:
+        if codes_file is not None or codes:
+            filter_reader.warning("not set; filter ignored, loads all units", at="level")
+        return None
+    if not codes:
+        filter_reader.warning("level set but no codes; loads all units")
+        return None
+    return {"level": level, "codes": codes}
+
+
+def _read_filter_file(filter_reader: ConfigReader, data_dir):
+    """Sorted codes in the filter file, a data file under `data_dir`.
+
+    `FAILED` with a problem; `FAILED` with none when the data dir failed."""
+    found_paths = filter_reader.data_file("file", data_dir, give="a path")
+    if found_paths is FAILED:
+        return FAILED
+    found_path = found_paths[0]
+    try:
+        return sorted(Geography.load_codes_from_file(found_path))
+    except (OSError, UnicodeDecodeError) as error:
+        filter_reader.problem(unreadable_file_message(found_path, error), at="file")
+        return FAILED
+
+
+class Geography(ConfigStage):
     """
     Main geography container. Loads and manages hierarchical geographical units.
     Generic implementation that works with any geography structure.
@@ -63,37 +204,56 @@ class Geography:
 
     @staticmethod
     def load_codes_from_file(file_path):
-        """
-        Load codes from a text file.
-        Ignores empty lines and lines starting with #.
+        """Set of codes in a text file, one per line; blank and `#` lines skipped.
 
-        Args:
-            file_path: Path to the filter file
+        Pure: raises `OSError` / `UnicodeDecodeError` for the caller to report."""
+        with open(file_path, "r", encoding="utf-8-sig") as codes_file:
+            stripped_lines = (line.strip() for line in codes_file)
+            return {line for line in stripped_lines if line and not line.startswith("#")}
 
-        Returns:
-            Set of codes
-        """
-        codes = set()
+    display_name = "Geography"
+    config_error = GeographyConfigError
+    config_key = "geography"
+
+    @classmethod
+    def parse(cls, reader: ConfigReader, context) -> GeographyConfig:
+        """Read a `geography` block. Fields of a block with problems may be `FAILED`."""
+        data_dir = reader.data_dir()
+        levels = _parse_levels(reader)
+        hierarchy_file = reader.data_file("hierarchy_file", data_dir, give="a path or a list of paths")
+        coord_files = _parse_coord_files(reader, levels, data_dir)
+        load_all = reader.true_or_false("load_all", default=False)
+        # `load_all: true` ignores the filter, silently, so it is not checked.
+        filters = None if load_all is True else _parse_filter(reader, levels, data_dir)
+        return GeographyConfig(
+            data_dir=data_dir,
+            levels=levels,
+            hierarchy_file=hierarchy_file,
+            coord_files=coord_files,
+            filters=filters,
+        )
+
+    @classmethod
+    def build(cls, parsed: GeographyConfig) -> "Geography":
+        """Load the geography the parsed block names; `GeographyError` if its data cannot load."""
+        geography = cls(
+            data_dir=parsed.data_dir,
+            levels=parsed.levels,
+            filters=parsed.filters,
+            hierarchy_file=parsed.hierarchy_file,
+            coord_files=parsed.coord_files,
+        )
         try:
-            with open(file_path, "r", encoding="utf-8-sig") as f:
-                for line in f:
-                    line = line.strip()
-                    # Skip empty lines and comments
-                    if line and not line.startswith("#"):
-                        codes.add(line)
-            logger.info(f"Loaded {len(codes)} codes from {file_path}")
-        except FileNotFoundError:
-            logger.error(f"Filter file not found: {file_path}")
-            raise
-        return codes
+            geography.load_from_csv()
+        except (ValueError, StackedInputError, pr.DataFileNotFoundError) as error:
+            raise GeographyError(f"Geography data cannot be loaded: {error}") from error
+        return geography
 
     def load_from_csv(self):
         """
         Load geography data from the configured hierarchy and coordinate CSVs.
         Each may be a single file or a list of files stacked into one table.
         """
-        import os
-
         logger.info(f"Loading geography from {self.data_dir}")
 
         # 1. Load hierarchy file(s) (define parent-child relationships)
@@ -103,10 +263,9 @@ class Geography:
                 "and optionally 'coord_files' (a {level: path-or-list} mapping); "
                 "relative paths resolve against geography data_dir."
             )
-        hierarchy_paths = [
-            os.path.join(self.data_dir, p)
-            for p in as_path_list(self.hierarchy_file, "geography.hierarchy_file")
-        ]
+        hierarchy_paths = pr.data_file_paths(
+            self.hierarchy_file, self.data_dir, "geography.hierarchy_file"
+        )
         # Leaf units are the row keys: the same smallest-level unit defined in
         # two files (or twice in one) is a data error, not something to merge.
         hierarchy_df = load_stacked_csv(
@@ -149,11 +308,25 @@ class Geography:
                 )
                 raise ValueError(f"Invalid filter level: {filter_level}")
 
-            filter_col = filter_level
-
-            # Filter the hierarchy to only include rows with these names
+            # Codes are text (from YAML or a file); pandas may read the column
+            # as numbers, so match on its text form.
+            filter_codes = {str(code) for code in filter_names}
+            column_as_text = hierarchy_df[filter_level].map(_code_text)
             original_size = len(hierarchy_df)
-            hierarchy_df = hierarchy_df[hierarchy_df[filter_col].isin(filter_names)]
+            hierarchy_df = hierarchy_df[column_as_text.isin(filter_codes)]
+
+            unmatched_codes = sorted(filter_codes - set(column_as_text))
+            if len(unmatched_codes) == len(filter_codes):
+                raise ValueError(
+                    f"Geography filter matched no {filter_level} units; codes "
+                    f"{unmatched_codes[:5]} are not in the hierarchy's "
+                    f"{filter_level} column, e.g. {list(column_as_text.unique()[:5])}."
+                )
+            if unmatched_codes:
+                logger.warning(
+                    f"{len(unmatched_codes)} of {len(filter_codes)} {filter_level} "
+                    f"filter codes match no unit: {unmatched_codes[:5]}"
+                )
 
             logger.info(
                 f"Applied {filter_level} filter: {len(filter_names)} names specified, "
@@ -174,10 +347,9 @@ class Geography:
         }
         coords = {level: {} for level in self.levels}
         for level, file_spec in self.coord_files.items():
-            coord_paths = [
-                os.path.join(self.data_dir, p)
-                for p in as_path_list(file_spec, f"geography.coord_files.{level}")
-            ]
+            coord_paths = pr.data_file_paths(
+                file_spec, self.data_dir, f"geography.coord_files.{level}"
+            )
             coord_df = load_stacked_csv(coord_paths, label=f"{level} coordinates")
             self._validate_coord_columns(coord_df, coord_paths, level)
             for _candidate in ("geo_unit", level.lower(), level):

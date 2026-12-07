@@ -22,37 +22,25 @@ eligibility:
 
   global_filters:
     - attribute: "age"
-      type: "numerical"
       description: "Only consider working-age people"
       min: 18
       max: 64
 
     - attribute: "properties.workplace_mgu"
-      type: "categorical"
       description: "Geographical unit name for where they are supposed to work"
+      present: true
 
     - attribute: "properties.work_sector"
-      type: "categorical"
       description: "Only sector I workers (accommodation and food service)"
       values: ["I"]
 
     - attribute: "residence.type"
-      type: "categorical"
       description: "Exclude people in care homes, prisons, and student dorms"
       values: ["household"]
 
     - attribute: "properties.work_mode"
-      type: "categorical"
       description: "Only on-site workers take a post here; From_Home workers have an employer but no on-site post"
       values: ["Normal", "Hybrid"]
-
-  attributes:
-    - name: "properties.work_sector"
-      type: "categorical"
-      description: "Person's work_sector should be I"
-      matching_rules:
-        "I": ["I"]
-      case_sensitive: false
 
 venue_selection:
   consider_by: "geo_unit"

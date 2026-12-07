@@ -48,7 +48,6 @@ eligibility:
   global_filters:
     # Age filter
     - attribute: "age"
-      type: "numerical"
       description: "Age restriction"
       min: 14  # Change as needed
       max: 120

@@ -1,12 +1,88 @@
+import glob
 import logging
 import pandas as pd
 import os
 from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
 from .venue import Venue
+from may.geography.geography import check_geo_level
+from may.preflight.config_reader import FAILED, ConfigReader
+from may.preflight.config_stage import ConfigError, ConfigStage
 from may.utils import path_resolver as pr
-from may.utils.yaml_loader import load_yaml
 
 logger = logging.getLogger("venuemanager")
+
+DEFAULT_CONFIG_FILE = "venues_config.yaml"
+
+
+def _warn_unpaired_filter(type_reader: ConfigReader) -> None:
+    if type_reader.value("filter_column") and not type_reader.value("filter_values"):
+        type_reader.warning("not set; filter_column ignored", at="filter_values")
+    if type_reader.value("filter_values") and not type_reader.value("filter_column"):
+        type_reader.warning("not set; filter_values ignored", at="filter_column")
+
+
+def _parse_batch_pattern(type_reader: ConfigReader, data_dir):
+    """The one `{unit}` file pattern; it must match a file for some unit. Units are
+    unknown before the geography loads, so `{unit}` matches anything."""
+    raw = type_reader.value("filename")
+    if isinstance(raw, list):
+        type_reader.problem(f"batch_mode takes one pattern, not a list; got {raw!r}", at="filename")
+        return FAILED
+    pattern = type_reader.name("filename", give="a file pattern containing {unit}")
+    if pattern is FAILED:
+        return FAILED
+    if "{unit}" not in pattern:
+        type_reader.problem(f"batch_mode pattern must contain '{{unit}}'; got {pattern!r}", at="filename")
+        return FAILED
+    if data_dir is FAILED:
+        return pattern
+    unit_glob = "*".join(glob.escape(part) for part in pattern.split("{unit}"))
+    if not glob.glob(os.path.join(glob.escape(data_dir), unit_glob)):
+        type_reader.problem(
+            f"pattern {pattern!r} matched no files in {data_dir}", at="filename"
+        )
+        return FAILED
+    return pattern
+
+
+def _parse_venue_type(type_reader: ConfigReader, data_dir, context):
+    """`(type config, file paths)`: the written mapping with a batch type's pattern and level
+    as text; paths of an enabled non-batch type's files, else None."""
+    type_config = dict(type_reader.value())
+    enabled = type_reader.true_or_false("enabled", default=True)
+    batch_mode = type_reader.true_or_false("batch_mode", default=False)
+    _warn_unpaired_filter(type_reader)
+    if enabled is not True or batch_mode is FAILED:
+        # Disabled types are never loaded; failed flags leave their needs unknown.
+        return type_config, None
+    if batch_mode is False:
+        if "level" in type_reader.keys():
+            type_reader.warning("unused; batch_mode is not true", at="level")
+        paths = type_reader.data_file("filename", data_dir, give="a path or a list of paths")
+        return type_config, None if paths is FAILED else paths
+    type_config["filename"] = _parse_batch_pattern(type_reader, data_dir)
+    level = type_reader.name("level", give="the geo level {unit} names")
+    if level is not FAILED:
+        level = check_geo_level(type_reader, "level", context)
+    type_config["level"] = level
+    return type_config, None
+
+
+@dataclass(frozen=True)
+class VenueConfig:
+    """Parsed `venues` block and its YAML file; read by `VenueManager.parse`.
+
+    `venue_types` maps each type name (as text) to its written mapping; a batch type's
+    `filename` and `level` are text. Fields of a block with problems may be `FAILED`."""
+
+    data_dir: str
+    config_path: str
+    venue_types: dict
+    filter_by_geography: Optional[bool]
+    # Absolute paths of each enabled non-batch type's files; batch types have none.
+    venue_paths: Dict[str, List[str]] = field(default_factory=dict)
 
 
 class VenueError(Exception):
@@ -14,12 +90,16 @@ class VenueError(Exception):
     PopulationError: the engine works on complete data or fails loudly."""
 
 
-class VenueManager:
+class VenueConfigError(ConfigError, VenueError):
+    """The `venues` config block cannot be used; `.report` holds the findings."""
+
+
+class VenueManager(ConfigStage):
     """
     Manages venues and their relationship to geographical units.
     """
 
-    def __init__(self, geography, data_dir="data/venues", filter_by_geography=True):
+    def __init__(self, geography, data_dir=None, filter_by_geography=True):
         self.geography = geography  # Reference to Geography object
         self.data_dir = data_dir
         self.venues_by_type_and_id = defaultdict(
@@ -360,11 +440,52 @@ class VenueManager:
 
         logger.info(f"Created {venues_created} {venue_type} venues")
 
+    display_name = "Venue"
+    config_error = VenueConfigError
+    config_key = "venues"
+
+    @classmethod
+    def parse(cls, reader: ConfigReader, context) -> VenueConfig:
+        """Read a `venues` block and its YAML file; batch `level`s are checked against
+        `context[Geography]`."""
+        file_reader = reader.config_file("config_file", default=DEFAULT_CONFIG_FILE)
+        # Venue files are relative to `data_dir`, else to the venue config file.
+        data_dir = reader.data_dir(folder=file_reader.folder)
+        type_readers = file_reader.entries("venue_types", give="a mapping of venue types")
+        venue_types = venue_paths = FAILED
+        if type_readers is not FAILED:
+            venue_types, venue_paths = {}, {}
+            for venue_type, type_reader in type_readers.items():
+                type_config, paths = _parse_venue_type(type_reader, data_dir, context)
+                venue_types[venue_type] = type_config
+                if paths is not None:
+                    venue_paths[venue_type] = paths
+        settings_reader = file_reader.section("settings", default={})
+        return VenueConfig(
+            data_dir=data_dir,
+            config_path=file_reader.found_path,
+            venue_types=venue_types,
+            filter_by_geography=settings_reader.true_or_false("filter_by_geography", default=None),
+            venue_paths=venue_paths,
+        )
+
+    @classmethod
+    def build(cls, parsed: VenueConfig, *, geography) -> "VenueManager":
+        """Load the venues the parsed block names onto the live `geography`."""
+        logger.info(f"Loading venue configuration from {parsed.config_path}")
+        settings = {}
+        if parsed.filter_by_geography is not None:
+            settings["filter_by_geography"] = parsed.filter_by_geography
+        venue_manager = cls(geography, data_dir=parsed.data_dir, **settings)
+        venue_manager._load(parsed)
+        return venue_manager
+
     def load_venue_type_from_csv(
         self, venue_type, filename, filter_column=None, filter_values=None, dtype=None
     ):
         """
-        Load venues of a specific type from CSV (relative to data_dir).
+        Load venues of a specific type from CSV (relative paths join data_dir;
+        absolute paths are used as given).
         ``filename`` may be a single file or a list of files stacked into one
         table; all files must share the same columns.
 
@@ -382,14 +503,17 @@ class VenueManager:
         file and mixed in another arrives with two types and fails the stacking
         check; naming the type here settles it for the whole stack.
         """
-        from may.utils.stacked_input import as_path_list, load_stacked_csv
+        from may.utils.stacked_input import load_stacked_csv
 
-        venue_paths = [
-            os.path.join(self.data_dir, p)
-            for p in as_path_list(filename, f"venue type '{venue_type}'")
-        ]
-
+        if self.data_dir is None:
+            raise VenueError(
+                f"Cannot load venue type '{venue_type}' from CSV: VenueManager "
+                "has no data_dir; build it with VenueManager.from_config."
+            )
         try:
+            venue_paths = pr.data_file_paths(
+                filename, self.data_dir, f"venue type '{venue_type}'"
+            )
             read_kwargs = {"dtype": dtype} if dtype else {}
             venue_df = load_stacked_csv(
                 venue_paths, label=f"{venue_type} venues", **read_kwargs
@@ -405,64 +529,15 @@ class VenueManager:
             filter_values=filter_values,
         )
 
-    def load_from_yaml_config(self, config_file="venues_config.yaml"):
-        """
-        Load venues from a YAML configuration file.
-
-        The YAML file defines which venue types to load and their settings.
-
-        Example YAML structure:
-        ```yaml
-        venue_types:
-          hospital:
-            enabled: true
-            filename: hospitals.csv
-            description: "Healthcare facilities"
-          school:
-            enabled: false
-            filename: schools.csv
-
-        settings:
-          filter_by_geography: true
-        ```
-
-        Args:
-            config_file: Path to YAML config file. ${...} templating is applied
-                first; an absolute result is used as-is. A relative path is tried
-                against the current working directory, then against data_dir.
-        """
-        config_path = pr.resolve(config_file)
-        if not os.path.isabs(config_path) and not os.path.exists(config_path):
-            # Relative path not found from CWD, so try data_dir-relative.
-            config_path = os.path.join(self.data_dir, config_path)
-        if not os.path.exists(config_path):
-            raise VenueError(f"Venue config file not found: {config_path}")
-
-        logger.info(f"Loading venue configuration from {config_path}")
-        config = load_yaml(config_path)
-
-        if not config:
-            raise VenueError(f"Empty venue configuration file: {config_path}")
-        if "venue_types" not in config:
-            raise VenueError(f"Venue config has no 'venue_types' key: {config_path}")
-
-        # Parse settings if provided
-        settings = config.get("settings", {})
-        if "filter_by_geography" in settings:
-            self.filter_by_geography = settings["filter_by_geography"]
-            self._loaded_geo_units = set(self.geography.get_all_units().keys())
-
-        venue_types_config = config["venue_types"]
-
-        # An explicit empty mapping is a valid "this world has no venues"
-        # declaration; a *missing* venue_types key (above) is a config error.
-        if not venue_types_config:
+    def _load(self, venue_config: VenueConfig) -> None:
+        """Load every enabled venue type of a parsed config; records all type configs."""
+        if not venue_config.venue_types:
             logger.info("venue_types is empty; loading no venues.")
             return
 
         enabled_types = []
         disabled_types = []
-        for venue_type, type_config in venue_types_config.items():
+        for venue_type, type_config in venue_config.venue_types.items():
             self.venue_configs[venue_type] = type_config
             if not type_config.get("enabled", True):
                 disabled_types.append(venue_type)
@@ -475,60 +550,41 @@ class VenueManager:
 
         for venue_type in enabled_types:
             type_config = self.venue_configs[venue_type]
-            filename = type_config.get("filename")
-            if not filename:
-                raise VenueError(
-                    f"Venue type '{venue_type}' is enabled but has no 'filename'."
-                )
-            filter_column = type_config.get("filter_column")
-            filter_values = type_config.get("filter_values")
-            dtype = type_config.get("dtype")
-
+            filename = type_config["filename"]
+            load_options = {
+                "filter_column": type_config.get("filter_column"),
+                "filter_values": type_config.get("filter_values"),
+                "dtype": type_config.get("dtype"),
+            }
             if type_config.get("batch_mode", False):
-                # One file per batch-partition-level (levels[1]) unit,
-                # named by substituting {unit} into the filename. Absent per-unit
-                # files are skipped (partial geographies are routine), but an
-                # enabled batch type matching zero files is a hard error.
-                if not isinstance(filename, str):
-                    raise VenueError(
-                        f"Batch venue type '{venue_type}' takes a single "
-                        f"filename pattern, not a list; got {filename!r}."
-                    )
-                if "{unit}" not in filename:
-                    raise VenueError(
-                        f"Batch venue type '{venue_type}' filename must contain "
-                        f"the '{{unit}}' placeholder; got {filename!r}."
-                    )
-                units = self.geography.get_units_by_level(self.geography.levels[1])
-                matched = 0
-                for unit_name in units.keys():
-                    unit_filename = filename.replace("{unit}", unit_name)
-                    if not os.path.exists(os.path.join(self.data_dir, unit_filename)):
-                        continue
-                    self.load_venue_type_from_csv(
-                        venue_type,
-                        unit_filename,
-                        filter_column=filter_column,
-                        filter_values=filter_values,
-                        dtype=dtype,
-                    )
-                    matched += 1
-                if matched == 0:
-                    raise VenueError(
-                        f"Batch venue type '{venue_type}' matched no files in "
-                        f"{self.data_dir} (pattern {filename!r})."
-                    )
+                self._load_batch_type(
+                    venue_type, filename, type_config["level"], load_options
+                )
             else:
                 self.load_venue_type_from_csv(
-                    venue_type,
-                    filename,
-                    filter_column=filter_column,
-                    filter_values=filter_values,
-                    dtype=dtype,
+                    venue_type, venue_config.venue_paths[venue_type], **load_options
                 )
 
         self._log_total_created()
         self._log_summary()
+
+    def _load_batch_type(self, venue_type, filename, level, load_options) -> None:
+        """One file per unit of `level`, named by substituting {unit} into the
+        filename. Absent per-unit files are skipped (partial geographies are
+        routine), but zero matches is a hard error."""
+        units = self.geography.get_units_by_level(level)
+        matched = 0
+        for unit_name in units.keys():
+            unit_filename = filename.replace("{unit}", unit_name)
+            if not os.path.exists(os.path.join(self.data_dir, unit_filename)):
+                continue
+            self.load_venue_type_from_csv(venue_type, unit_filename, **load_options)
+            matched += 1
+        if matched == 0:
+            raise VenueError(
+                f"Batch venue type '{venue_type}' matched no files in "
+                f"{self.data_dir} (pattern {filename!r})."
+            )
 
     def extend(self, other: "VenueManager"):
         """Adds all the venues from another instance of the VenueManager class into this instance.

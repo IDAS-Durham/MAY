@@ -15,6 +15,7 @@ import yaml
 
 from may.geography.geography import Geography
 from may.venue_distributor.route_distributor import RouteDistributor
+from tests.test_unit.may.venue_distributor.distributor_checks import build_distributor, from_config
 
 LEVELS = ["SGU", "MGU", "LGU"]
 
@@ -58,6 +59,7 @@ def world(tmp_path):
 def pool_config(tmp_path):
     cfg = {
         "distributor_type": "route",
+        "origin_source": {"level": "SGU"},
         "leg_venue_type": "bus_line",
         "leg_subset_key": "rider",
         "class_source": "properties.commute_mode",
@@ -81,7 +83,7 @@ def pool_config(tmp_path):
 
 @pytest.fixture
 def dist(pool_config):
-    return RouteDistributor(config_file=str(pool_config))
+    return from_config(str(pool_config))
 
 
 def test_journey_inside_one_lgu_uses_an_origin_keyed_pool(dist, world):
@@ -154,7 +156,7 @@ def test_missing_coordinates_fail_loudly(dist, world, tmp_path):
 
 def test_pool_rule_does_not_load_a_legs_table(dist):
     """The point of the rule is that there is no table to read."""
-    assert dist.legs_table_path is None
+    assert dist.legs_table_paths is None
 
 
 # --- catchment ------------------------------------------------------------
@@ -164,8 +166,11 @@ def test_pool_rule_does_not_load_a_legs_table(dist):
 
 @pytest.fixture
 def catchment_dist(tmp_path):
+    (tmp_path / "legs.csv").write_text("")
     cfg = {
+        "legs_table": str(tmp_path / "legs.csv"),
         "distributor_type": "route",
+        "origin_source": {"level": "SGU"},
         "leg_venue_type": "train_line",
         "leg_subset_key": "rider",
         "class_source": "properties.commute_mode",
@@ -176,7 +181,7 @@ def catchment_dist(tmp_path):
     }
     p = tmp_path / "catch.yaml"
     p.write_text(yaml.safe_dump(cfg))
-    d = RouteDistributor(config_file=str(p))
+    d = from_config(str(p))
     # A table serving only M1 <-> M3.
     leg = {"leg_idx": 0, "line_id": "L1", "board_mgu": "M1",
            "alight_mgu": "M3", "t_board_min": 0, "t_alight_min": 20}
@@ -281,3 +286,23 @@ def test_rail_is_refused_when_reaching_the_stations_costs_more_than_going_direct
 
     assert legs is None
     assert catchment_dist._stats["misses_access_exceeds_direct"] == 1
+
+
+class _RecordingVenues:
+    def create_venue(self, venue_type, geo_unit, properties):
+        return types.SimpleNamespace(type=venue_type, geographical_unit=geo_unit, name=None)
+
+
+def test_line_venue_is_placed_at_the_origin_source_level(pool_config, world):
+    """The line venue sits in the rider's ancestor at origin_source.level, not
+    at whatever level happens to be second in the hierarchy (MGU here)."""
+    config = yaml.safe_load(pool_config.read_text())
+    config["origin_source"] = {"type": "ancestor", "from": "geographical_unit", "level": "LGU"}
+    distributor = build_distributor(config)
+    world.venues = _RecordingVenues()
+    rider = types.SimpleNamespace(geographical_unit=world.geography.get_unit("SM1"))
+
+    venue = distributor._get_or_create_line_venue(world, "bus_pool_M1", rider)
+
+    assert venue.geographical_unit.name == "Ayr, City of"
+    assert venue.geographical_unit.level == "LGU"

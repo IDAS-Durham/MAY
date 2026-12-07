@@ -1,15 +1,19 @@
 import logging
-from typing import List, Dict
+from typing import List
 
 logger = logging.getLogger(__name__)
-FALLBACK_STRATEGIES = {"skip", "relax_distance", "relax_capacity", "assign_closest"}
+
+
+def overflowing(allocation):
+    """`allocation` with full venues kept as candidates."""
+    return {**allocation, "when_full": "overflow"}
 
 
 class _FallbackMixin:
     def handle_fallbacks(self, unallocated_people: List, venues: List, world) -> List:
         """Handle people who couldn't be allocated during the normal pass."""
-        fallback_config = self.config.get("fallback", {})
-        strategy = fallback_config.get("strategy", "skip")
+        fallback = self.owner.config["fallback"]
+        strategy = fallback["strategy"]
 
         if strategy == "skip" or not unallocated_people:
             return unallocated_people
@@ -19,65 +23,41 @@ class _FallbackMixin:
         )
 
         if strategy == "relax_distance":
-            return self._relax_distance(unallocated_people, venues, fallback_config)
-        elif strategy == "relax_capacity":
+            return self._relax_distance(unallocated_people, venues, fallback["relax_params"])
+        if strategy == "relax_capacity":
             return self._relax_capacity(unallocated_people, venues)
-        elif strategy == "assign_closest":
-            return self._assign_closest(unallocated_people, venues)
-        else:
-            raise ValueError(
-                f"Unknown fallback.strategy {strategy!r}; expected one of "
-                f"{sorted(FALLBACK_STRATEGIES)}."
-            )
+        return self._assign_closest(unallocated_people, venues)
 
-    def _relax_distance(self, people: List, venues: List, config: Dict) -> List:
+    def _relax_distance(self, people: List, venues: List, relax_params) -> List:
         """Retry allocation with progressively relaxed distance constraints."""
-        relax_params = config.get("relax_params", {})
-        multiplier = relax_params.get("distance_multiplier", 2.0)
-        max_iters = relax_params.get("max_iterations", 3)
+        multiplier = relax_params["distance_multiplier"]
+        max_iters = relax_params["max_iterations"]
 
         remaining = list(people)
-        selection_config = self.config.get("venue_selection", {})
-        original_max_dist = selection_config.get("max_distance")
-        original_count = selection_config.get("count")
+        selection = self.owner.config["venue_selection"]
+        for iteration in range(max_iters):
+            if not remaining:
+                break
 
-        try:
-            for i in range(max_iters):
-                if not remaining:
-                    break
-
-                scale = multiplier ** (i + 1)
-                if original_max_dist is not None:
-                    selection_config["max_distance"] = original_max_dist * scale
-                if original_count is not None:
-                    selection_config["count"] = int(original_count * scale)
-
-                logger.info(
-                    f"  Relaxation iteration {i+1}/{max_iters} (distance x{scale:.1f})..."
-                )
-                remaining = self.allocate_individual(remaining, venues)
-        finally:
-            if original_max_dist is not None:
-                selection_config["max_distance"] = original_max_dist
-            if original_count is not None:
-                selection_config["count"] = original_count
+            scale = multiplier ** (iteration + 1)
+            relaxed_selection = {
+                **selection,
+                "max_distance": selection["max_distance"] * scale,
+                "count": int(selection["count"] * scale),
+            }
+            logger.info(
+                f"  Relaxation iteration {iteration+1}/{max_iters} (distance x{scale:.1f})..."
+            )
+            remaining = self.allocate_individual(remaining, venues, venue_selection=relaxed_selection)
 
         return remaining
 
     def _relax_capacity(self, people: List, venues: List) -> List:
         """Retry allocation while ignoring capacity limits."""
-        original_when_full = self.config.get("allocation", {}).get(
-            "when_full", "exclude"
+        logger.info("  Relaxing capacity constraints...")
+        return self.allocate_individual(
+            people, venues, allocation=overflowing(self.owner.config["allocation"])
         )
-        self.config.setdefault("allocation", {})["when_full"] = "overflow"
-
-        try:
-            logger.info("  Relaxing capacity constraints...")
-            remaining = self.allocate_individual(people, venues)
-        finally:
-            self.config["allocation"]["when_full"] = original_when_full
-
-        return remaining
 
     def _assign_closest(self, people: List, venues: List) -> List:
         """Assign each person to their absolute closest venue, ignoring ALL other constraints."""

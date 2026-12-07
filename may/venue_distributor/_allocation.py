@@ -38,7 +38,8 @@ def _multinomial_capacity_draw(remaining: np.ndarray, n: int) -> Tuple[np.ndarra
 
 
 from ._filtering import _FilteringMixin
-from ._fallbacks import FALLBACK_STRATEGIES, _FallbackMixin
+from .distributor_settings import FALLBACK_STRATEGIES
+from ._fallbacks import _FallbackMixin
 from ._special_cases import SPECIAL_CASE_STRATEGIES, _SpecialCasesMixin
 from ._matching import SELECT_VENUE_STRATEGIES, _MatchingMixin
 from ._strategies import _AllocationMixin
@@ -58,18 +59,16 @@ class VenueAllocation(
 
     def __init__(self, owner):
         self.owner = owner
-        self.config = owner.config
         self.verbose = owner.verbose
         self.venue_attribute_cache = {}
         self.categorical_index = {}
         self.num_constraints = {}
         self.numerical_match_rules = []
-        self.categorical_match_rules = []
+        self.indexed_categorical_rules = []
         self.attribute_index_built = False
         self.venue_id_to_idx = {}
-        eligibility = self.config.get("eligibility", {})
         self.attribute_names = [
-            r.get("name") for r in eligibility.get("attributes", [])
+            attribute["name"] for attribute in owner.config["eligibility"]["attributes"]
         ]
         self.attr_getters = [
             lambda p, attr=name: get_attribute(p, attr)

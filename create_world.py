@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
 import cProfile
+import gc
 import os
 import logging
 import sys
 import numpy as np
 import numba as nb
 import yaml
-from may.config_loader import setup_geography
-from may.geography import VenueManager, VenueError
+from may.geography import Geography, GeographyError, VenueManager, VenueError
 from may.population import PopulationManager, PopulationError
+from may.serialization import WorldSerializer
 from may.world import World
 from may.social_networks import SocialNetworkBuilder
-from may.serialization.preflight import warn_about_venue_property_gaps
+from may.preflight.preflight_coordinator import run_preflight
+from may.preflight.config_stage import PreflightError
 from may.utils import path_resolver as pr
 from may.utils import build_profile as bp
-from may.timeline import TimelineError, require_config_path, run_timeline, step_label
+from may.timeline import Timeline, TimelineError, run_timeline, step_label
+from may.relationships import RomanticDistributor
 #from debug_scripts.check_multiple_jobs import analyze_multiple_jobs
 
 logger = logging.getLogger("create_world")
@@ -51,48 +54,6 @@ def set_random_seed(seed=999):
 set_random_seed(0)
 
 
-VALID_POPULATION_TYPES = {"matrix", "explicit", "explicit_batch"}
-
-
-def setup_population(config, geo):
-    """Build the PopulationManager, failing loud on bad config or missing data.
-    ``data_dir`` is resolved once and used by
-    every mode; ``type`` is validated against the closed set rather than
-    silently dispatching to matrix. Raises PopulationError on any miss."""
-    pop_config = config.get("population", {})
-    data_dir = pr.resolve(pop_config.get("data_dir", "data/population"))
-    population = PopulationManager(geography=geo, data_dir=data_dir)
-
-    pop_type = pop_config.get("type", "matrix")
-    if pop_type not in VALID_POPULATION_TYPES:
-        raise PopulationError(
-            f"Unknown population.type {pop_type!r}; expected one of "
-            f"{sorted(VALID_POPULATION_TYPES)}."
-        )
-
-    column_mapping = pop_config.get("column_mapping", {})
-    if pop_type == "explicit_batch":
-        population.load_batch_explicit_from_csv(
-            data_dir=data_dir, column_mapping=column_mapping
-        )
-    elif pop_type == "explicit":
-        filename = pop_config.get("filename")
-        if not filename:
-            raise PopulationError(
-                "population.type 'explicit' requires a 'filename' in configuration."
-            )
-        population.load_explicit_from_csv(
-            filename=filename, column_mapping=column_mapping
-        )
-    else:  # matrix
-        male_file = pop_config.get("demographics_male_file", "demographics_male.csv")
-        female_file = pop_config.get("demographics_female_file", "demographics_female.csv")
-        population.load_demographics_from_csv(male_file, female_file)
-        population.generate_population()
-
-    return population
-
-
 def parse_args(argv=None):
     """Parse the CLI. Shared with the entry point below, which needs to know
     whether cProfile was asked for before the build starts."""
@@ -115,6 +76,11 @@ def parse_args(argv=None):
         action="store_true",
         help="Also record function-level cProfile data. Slows the build and shifts the timings it reports, so it is off by default."
     )
+    parser.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help="Check the config and exit (0 if clean, 1 on problems) without building or writing anything."
+    )
     return parser.parse_args(argv)
 
 
@@ -134,66 +100,50 @@ def main(args=None):
     with open(args.config, "r", encoding="utf-8-sig") as f:
         config = yaml.safe_load(f)
 
-    # Initialise path resolver from roots declared in config.yaml
-    from pathlib import Path as _Path
-    _config_yaml_dir = str(_Path(args.config).resolve().parent)
-    pr.init(
-        config_root=config.get("config_root", _config_yaml_dir),
-        data_root=config.get("data_root", None),
-        output_root=config.get("output_root", str(_Path.cwd() / "output")),
-    )
+    # Config blocks are read only by preflight; the build uses what it parsed.
+    # Exceptions: the raw reads listed in ADR-0009's Known gaps.
+    try:
+        context = run_preflight(config, args.config)
+    except PreflightError:
+        logger.error("Preflight failed; fix the config problems above and rerun.")
+        sys.exit(1)
+
+    if getattr(args, "preflight_only", False):
+        logger.info("--preflight-only given; stopping before the build.")
+        return None
+
+    serialisation = WorldSerializer.build(context[WorldSerializer])
 
     # Every build records what its stages cost. The profile lands next to the
     # world this run produces.
-    profile_output_dir = pr.resolve(config.get("serialization", {}).get("output_dir", "."))
-    bp.start(profile_output_dir, args.config, cprofile_enabled=getattr(args, "profile", False))
+    bp.start(serialisation.output_dir, args.config, cprofile_enabled=getattr(args, "profile", False))
 
     # Setup geography from config and command-line arguments
     with bp.stage("geography_load", "pipeline"):
-        geo, _ = setup_geography(config=config)
-
-        # Load the geography data
-        geo.load_from_csv()
+        try:
+            geo = Geography.build(context[Geography])
+        except GeographyError as e:
+            logger.error(f"Geography loading failed: {e}")
+            sys.exit(1)
         bp.bind(geography=geo)
 
     # Load venues
     logger.info("")
     logger.info("Loading venues...")
     with bp.stage("venues_load", "pipeline"):
-        venue_config = config.get("venues", {})
-        venues = VenueManager(
-            geography=geo,
-            data_dir=pr.resolve(venue_config.get("data_dir", "data/venues"))
-        )
-
-        yaml_config_file = pr.resolve(venue_config.get("config_file", "venues_config.yaml"))
         try:
-            venues.load_from_yaml_config(yaml_config_file)
+            venues = VenueManager.build(context[VenueManager], geography=geo)
         except VenueError as e:
             logger.error(f"Venue loading failed: {e}")
             sys.exit(1)
         bp.bind(venues=venues)
-
-        # Compare the export schema with the venue files here, at the point
-        # where acting on a mismatch still costs one restart.
-        serial_settings = config.get("serialization", {})
-        if serial_settings.get("enabled", True) and serial_settings.get("config_file"):
-            with open(pr.resolve(serial_settings["config_file"]), "r",
-                      encoding="utf-8-sig") as f:
-                serial_schema = yaml.safe_load(f) or {}
-            with open(yaml_config_file, "r", encoding="utf-8-sig") as f:
-                venues_schema = yaml.safe_load(f) or {}
-            warn_about_venue_property_gaps(
-                serial_schema, venues_schema,
-                pr.resolve(venue_config.get("data_dir", "data/venues")),
-            )
 
     # Load population
     logger.info("")
     logger.info("Loading population...")
     with bp.stage("population_load", "pipeline"):
         try:
-            population = setup_population(config, geo)
+            population = PopulationManager.build(context[PopulationManager], geography=geo)
         except PopulationError as e:
             logger.error(f"Population loading failed: {e}")
             sys.exit(1)
@@ -212,7 +162,7 @@ def main(args=None):
     logger.info(world)
 
     try:
-        run_timeline(world, config)
+        run_timeline(world, context[Timeline])
     except TimelineError:
         # Already logged by the failing step.
         sys.exit(1)
@@ -229,7 +179,7 @@ def main(args=None):
         relationship_configs = relationship_config.get("relationships", [])
 
         for rel_config in relationship_configs:
-            config_path = require_config_path(
+            config_path = pr.require_config_path(
                 "Every `relationship_pipeline.relationships` entry", rel_config
             )
 
@@ -247,24 +197,16 @@ def main(args=None):
                     sys.exit(1)
 
     # ROMANTIC RELATIONSHIPS - Sexual orientation and partnerships
-    romantic_config = config.get("romantic_relationships", {})
-
-    if romantic_config.get("enabled", False):
+    romantic_settings = context[RomanticDistributor]
+    if romantic_settings.enabled:
         logger.info("")
         logger.info("=" * 60)
         logger.info("ROMANTIC RELATIONSHIPS")
         logger.info("=" * 60)
 
-        config_path = require_config_path(
-            "`romantic_relationships.enabled: true`", romantic_config,
-            " naming this scenario's romantic-relationships YAML",
-        )
-
-        with bp.stage("romantic_relationships", "romantic", detail=config_path):
+        with bp.stage("romantic_relationships", "romantic", detail=romantic_settings.config_path):
             try:
-                from may.relationships.romantic_relationships import RomanticDistributor
-                distributor = RomanticDistributor(world, config_path)
-                distributor.distribute_all()
+                RomanticDistributor.build(romantic_settings, world=world).distribute_all()
 
             except Exception as e:
                 logger.error(f"Failed to distribute romantic relationships: {e}")
@@ -280,26 +222,16 @@ def main(args=None):
     logger.info("=" * 60)
 
     # Export world to HDF5 for C++ simulation
-    serial_config = config.get("serialization", {})
-    if serial_config.get("enabled", True):
+    if serialisation.enabled:
         logger.info("")
         logger.info("Exporting world to HDF5...")
         with bp.stage("hdf5_export", "pipeline"):
             try:
-                config_file = serial_config.get("config_file")
-                if not config_file:
-                    raise ValueError(
-                        "serialization.enabled is true but serialization.config_file "
-                        "is missing — a serialization schema is required."
-                    )
-                output_dir = pr.resolve(serial_config.get("output_dir", "."))
-                filename = args.filename or serial_config.get("filename", "world_state.h5")
-
-                if output_dir != ".":
-                    os.makedirs(output_dir, exist_ok=True)
-
-                export_path = os.path.join(output_dir, filename)
-                world.export_to_hdf5(export_path, config_file=pr.resolve(config_file))
+                os.makedirs(serialisation.output_dir, exist_ok=True)
+                export_path = os.path.join(
+                    serialisation.output_dir, args.filename or serialisation.filename
+                )
+                world.export_to_hdf5(export_path, serialisation.schema)
             except Exception as e:
                 logger.error(f"Failed to serialize world to HDF5: {e}")
                 logger.exception(e)
@@ -321,17 +253,29 @@ if __name__ == "__main__":
         os.environ['PYTHONHASHSEED'] = '0'
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
-    cli_args = parse_args()
+    # At exit, CPython's cyclic GC walks and frees every object in the world
+    # before the process ends. People, subsets, venues and geography form one
+    # large reference cycle, so nothing is freed earlier, and for a full GB
+    # world (~1.2 billion objects) this took 66 minutes. gc.freeze() moves
+    # every live object out of the GC's reach, so the kernel reclaims the
+    # memory instead. atexit handlers, log flushing and the exit status are
+    # unchanged. It runs on every exit path, sys.exit(1) included. It stays
+    # here, not in main(): main() is imported by tests, and a frozen world
+    # would never be freed.
+    try:
+        cli_args = parse_args()
 
-    profiler = None
-    if cli_args.profile:
-        profiler = cProfile.Profile()
-        profiler.enable()
+        profiler = None
+        if cli_args.profile:
+            profiler = cProfile.Profile()
+            profiler.enable()
 
-    world = main(cli_args)
+        world = main(cli_args)
 
-    if profiler is not None:
-        profiler.disable()
-        recorder = bp.active()
-        if recorder is not None:
-            profiler.dump_stats(recorder.stats_path)
+        if profiler is not None:
+            profiler.disable()
+            recorder = bp.active()
+            if recorder is not None:
+                profiler.dump_stats(recorder.stats_path)
+    finally:
+        gc.freeze()

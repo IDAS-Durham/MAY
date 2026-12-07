@@ -2,6 +2,7 @@ import logging
 import numpy as np
 from typing import List, Dict, Tuple, Optional, Any
 from may.utils.attribute_access import get_attribute
+from may.venue_distributor.distributor_settings import normalise_match_value
 
 logger = logging.getLogger(__name__)
 SELECT_VENUE_STRATEGIES = {
@@ -18,8 +19,7 @@ class _MatchingMixin:
         """
         Pre-process venue attributes for fast filtering.
         """
-        eligibility = self.config.get("eligibility", {})
-        attributes = eligibility.get("attributes", [])
+        attributes = self.owner.config["eligibility"]["attributes"]
 
         # Reset and initialize basic indices
         self.venue_attribute_cache = {}
@@ -34,17 +34,17 @@ class _MatchingMixin:
         # Pre-filter rules to those that actually have venue components
         active_rules = []
         for rule in attributes:
-            attr_name = rule.get("name")
-            attr_type = rule.get("type")
+            attr_name = rule["name"]
+            attr_type = rule["type"]
 
-            if attr_type == "numerical" and rule.get("venue_constraints"):
-                v_con = rule.get("venue_constraints")
+            if attr_type == "numerical" and rule["venue_constraints"]:
+                v_con = rule["venue_constraints"]
                 active_rules.append(
                     {
                         "name": attr_name,
                         "type": "numerical",
-                        "min_col": v_con.get("min_column"),
-                        "max_col": v_con.get("max_column"),
+                        "min_col": v_con["min_column"],
+                        "max_col": v_con["max_column"],
                     }
                 )
                 # Initialize arrays with int32 min/max as "no constraint" sentinels
@@ -54,29 +54,20 @@ class _MatchingMixin:
                     "min": np.full(len(venues), _INT32_MIN, dtype=np.int32),
                     "max": np.full(len(venues), _INT32_MAX, dtype=np.int32),
                 }
-            elif attr_type == "categorical" and rule.get("venue_column"):
+            elif attr_type == "categorical" and rule["venue_column"]:
                 active_rules.append(
                     {
                         "name": attr_name,
                         "type": "categorical",
-                        "col": rule.get("venue_column"),
-                        "assume": "Mixed",
-                        "case_sensitive": rule.get("case_sensitive", False),
-                        "rules": rule.get("matching_rules", {}),
+                        "col": rule["venue_column"],
+                        "case_sensitive": rule["case_sensitive"],
+                        "rules": rule["matching_rules"],
                     }
                 )
 
         if not active_rules:
             self.attribute_index_built = True
             return
-
-        # Pre-process matching rules for categorical (avoiding repeated work)
-        for rule in active_rules:
-            if rule["type"] == "categorical" and not rule["case_sensitive"]:
-                rule["rules"] = {
-                    k.lower(): [v.lower() for v in vals]
-                    for k, vals in rule["rules"].items()
-                }
 
         # Single pass over venues
         for i, venue in enumerate(venues):
@@ -96,28 +87,15 @@ class _MatchingMixin:
                         self.num_constraints[attr_name]["max"][i] = int(float(max_val))
 
                 else:  # categorical
-                    v_val = v_props.get(rule["col"])
-                    if v_val is None or v_val == "":
-                        v_val = rule["assume"]
-
-                    if not rule["case_sensitive"]:
-                        v_val = str(v_val).lower() if v_val else ""
-
-                    allowed = rule["rules"].get(v_val)
-                    if allowed:
-                        for p_val in allowed:
-                            index_key = (attr_name, self.owner._normalize_value(p_val))
-                            if index_key not in self.categorical_index:
-                                self.categorical_index[index_key] = set()
-                            self.categorical_index[index_key].add(v_id)
+                    venue_value = normalise_match_value(v_props.get(rule["col"]), rule["case_sensitive"])
+                    for person_value in rule["rules"].get(venue_value, ()):
+                        self.categorical_index.setdefault((attr_name, person_value), set()).add(v_id)
 
         self.numerical_match_rules = [
             r for r in active_rules if r["type"] == "numerical"
         ]
-        self.categorical_match_rules = [
-            r
-            for r in active_rules
-            if r["type"] == "categorical" and not r.get("venue_column")
+        self.indexed_categorical_rules = [
+            r for r in active_rules if r["type"] == "categorical"
         ]
 
         self.attribute_index_built = True
@@ -152,7 +130,7 @@ class _MatchingMixin:
 
         # Expansion Tiers: Only triggered if explicitly configured and initial failed
         # Performance trade-off: skip people when the initial pool fails, keeping searches bounded.
-        if self.config.get("venue_selection", {}).get("consider_by") == "count":
+        if self.owner.config["venue_selection"]["consider_by"] == "count":
             # Strict mode: expand only when multiple search limits are configured
             if len(search_limits) <= 1:
                 return []
@@ -193,7 +171,7 @@ class _MatchingMixin:
         self, person, venues: List, person_attrs: Optional[Dict] = None
     ) -> List:
         """Filter venues based on person's attributes (age, gender, etc.)."""
-        match_attrs = getattr(self.owner, "_pre_processed_match_attrs", [])
+        match_attrs = self.owner.config["eligibility"]["attributes"]
 
         # Step 1: Pre-filter using categorical index
         venues = self.prefilter_venues_by_categorical(
@@ -216,7 +194,7 @@ class _MatchingMixin:
         self,
         person,
         venue,
-        attribute_rules: List[Dict],
+        attribute_rules: Tuple[Dict, ...],
         person_attrs: Optional[Dict] = None,
     ) -> bool:
         """Check if venue accepts person based on attribute rules using pre-computed arrays."""
@@ -244,28 +222,21 @@ class _MatchingMixin:
                 if v_max != np.iinfo(np.int32).max and person_value > v_max:
                     return False
 
-        # Categorical rules with venue_column are handled via prefilter_venues_by_categorical
-        # We only check those without a venue_column (rare but possible)
-        for rule in self.categorical_match_rules:
-            # Implement categorical check here if needed (not common in hot path)
-            pass
-
         return True
 
     def venue_accepts_person_uncached(
-        self, person, venue, attribute_rules: List[Dict]
+        self, person, venue, attribute_rules: Tuple[Dict, ...]
     ) -> bool:
         """Fallback for venues without cache."""
         for rule in attribute_rules:
-            attr_name = rule.get("name")
-            person_value = get_attribute(person, attr_name)
-            if person_value is None:
-                return False
+            person_value = get_attribute(person, rule["name"])
 
-            if rule.get("type") == "numerical":
+            if rule["type"] == "numerical":
+                if person_value is None:
+                    return False
                 if not self._check_numerical_constraint(person_value, venue, rule):
                     return False
-            elif rule.get("type") == "categorical":
+            elif rule["type"] == "categorical":
                 if not self._check_categorical_constraint(person_value, venue, rule):
                     return False
         return True
@@ -273,46 +244,24 @@ class _MatchingMixin:
     def prefilter_venues_by_categorical(
         self, person, venues: List, person_attrs: Optional[Dict] = None
     ) -> List:
-        """Pre-filter venues using categorical index for massive speedup."""
-        if not self.categorical_index:
+        """Pre-filter venues using categorical index for massive speedup.
+
+        Venues the index has not seen pass through to the uncached check."""
+        if not self.attribute_index_built or not self.indexed_categorical_rules:
             return venues
 
-        eligibility = self.config.get("eligibility", {})
-        attributes = eligibility.get("attributes", [])
+        filtered_ids = None
+        for rule in self.indexed_categorical_rules:
+            person_value = normalise_match_value(
+                self._get_person_attr(person, rule["name"], person_attrs), rule["case_sensitive"]
+            )
+            accepting_ids = self.categorical_index.get((rule["name"], person_value), set())
+            filtered_ids = accepting_ids if filtered_ids is None else filtered_ids & accepting_ids
 
-        categorical_filters = []
-        for rule in attributes:
-            if rule.get("type") == "categorical" and rule.get("venue_column"):
-                attr_name = rule.get("name")
-                val = self._get_person_attr(person, attr_name, person_attrs)
-                if val is not None:
-                    # Normalize and handle case sensitivity for pre-filtering
-                    norm_val = self.owner._normalize_value(val)
-
-                    # Search for the rule to check case sensitivity
-                    is_case_sensitive = True
-                    for rule in attributes:
-                        if rule.get("name") == attr_name:
-                            is_case_sensitive = rule.get("case_sensitive", False)
-                            break
-
-                    if not is_case_sensitive:
-                        norm_val = norm_val.lower()
-
-                    categorical_filters.append((attr_name, norm_val))
-
-        if not categorical_filters:
-            return venues
-
-        attr_name, val = categorical_filters[0]
-        filtered_ids = self.categorical_index.get((attr_name, val), set())
-
-        if len(categorical_filters) > 1:
-            filtered_ids = filtered_ids.copy()
-            for attr_name, val in categorical_filters[1:]:
-                filtered_ids &= self.categorical_index.get((attr_name, val), set())
-
-        return [v for v in venues if id(v) in filtered_ids]
+        return [
+            v for v in venues
+            if id(v) in filtered_ids or id(v) not in self.venue_id_to_idx
+        ]
 
     def select_venue(
         self, person, venues: List, person_location: Tuple[float, float]
@@ -321,7 +270,7 @@ class _MatchingMixin:
         if not venues:
             return None
 
-        strategy = self.config.get("allocation", {}).get("strategy", "random")
+        strategy = self.owner.config["allocation_choices"]["strategy"]
         if strategy == "random":
             return np.random.choice(venues)
         elif strategy == "closest":
@@ -416,14 +365,14 @@ class _MatchingMixin:
         )
 
     def find_eligible_venues_for_location(
-        self, location: Tuple[float, float], venues: List
+        self, location: Tuple[float, float], venues: List, venue_selection=None
     ) -> List:
-        """Find candidate venues based on distance/count config."""
-        selection = self.config.get("venue_selection", {})
-        consider_by = selection.get("consider_by", "count")
+        """Candidate venues under `venue_selection`, by default the distributor's own."""
+        selection = venue_selection or self.owner.config["venue_selection"]
+        consider_by = selection["consider_by"]
 
         if consider_by == "count":
-            count = selection.get("count", 5)
+            count = selection["count"]
             return self.owner._find_closest_venues(
                 location,
                 self.owner.venue_type,
@@ -432,8 +381,8 @@ class _MatchingMixin:
             )
 
         elif consider_by == "distance":
-            max_dist = selection.get("max_distance", 10)
-            unit = selection.get("max_distance_unit", "km")
+            max_dist = selection["max_distance"]
+            unit = selection["max_distance_unit"]
             if unit == "miles":
                 max_dist *= 1.60934
             elif unit == "meters":
@@ -464,15 +413,15 @@ class _MatchingMixin:
         return get_attribute(person, attr_name)
 
     def _check_numerical_constraint(self, val, venue, rule: Dict) -> bool:
-        constraints = rule.get("venue_constraints", {})
+        constraints = rule["venue_constraints"] or {"min_column": None, "max_column": None}
         min_v = (
-            venue.properties.get(constraints.get("min_column"))
-            if constraints.get("min_column")
+            venue.properties.get(constraints["min_column"])
+            if constraints["min_column"]
             else None
         )
         max_v = (
-            venue.properties.get(constraints.get("max_column"))
-            if constraints.get("max_column")
+            venue.properties.get(constraints["max_column"])
+            if constraints["max_column"]
             else None
         )
         if min_v is not None and val < min_v:
@@ -482,24 +431,6 @@ class _MatchingMixin:
         return True
 
     def _check_categorical_constraint(self, val, venue, rule: Dict) -> bool:
-        col = rule.get("venue_column")
-        if not col:
-            return True
-        v_val = venue.properties.get(col, "Mixed")
-        matching = rule.get("matching_rules", {})
-        if not rule.get("case_sensitive", False):
-            v_val = self.owner._normalize_value(v_val).lower()
-            val = self.owner._normalize_value(val).lower()
-            matching = {
-                k.lower(): [self.owner._normalize_value(v).lower() for v in vals]
-                for k, vals in matching.items()
-            }
-        else:
-            v_val = self.owner._normalize_value(v_val)
-            val = self.owner._normalize_value(val)
-            matching = {
-                k: [self.owner._normalize_value(v) for v in vals]
-                for k, vals in matching.items()
-            }
-
-        return val in matching.get(v_val, []) if v_val in matching else True
+        venue_value = normalise_match_value(venue.properties.get(rule["venue_column"]), rule["case_sensitive"])
+        person_value = normalise_match_value(val, rule["case_sensitive"])
+        return person_value in rule["matching_rules"].get(venue_value, ())

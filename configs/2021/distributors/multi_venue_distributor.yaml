@@ -41,6 +41,7 @@ venue_type_config:
   gym:
     count: 1  # Override default count for gym
     participation_filter:
+      # One path, or a list stacked into one table (same columns; each row_filters key in one row only)
       data_file: "${data_root}/population/leisure_participation/gym_attendance.csv"
       # Attributes to match against CSV rows
       row_filters:
@@ -61,13 +62,11 @@ eligibility:
   global_filters:
     # Age filter
     - attribute: "age"
-      type: "numerical"
       description: "Age restriction"
       min: 18  # Change as needed
       max: 120
 
     - attribute: "residence.type"
-      type: "categorical"
       description: "Only allocate people living in households or dorms"
       values: ["household", "student_dorms"]
 

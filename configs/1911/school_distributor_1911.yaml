@@ -56,16 +56,16 @@ venue_selection:
 #   global_filters: List of attribute filters. All must pass (AND logic).
 #     Each filter has:
 #       attribute: Name of the person attribute (checked in order: person.age/sex → person.properties → nested path)
-#       type:      "numerical" (min/max range) or "categorical" (value/values match)
-#       min/max:   Inclusive bounds for numerical filters.
-#       value:     Single match for categorical. values: list of matches.
+#       and one condition (no type: key; the condition sets how values compare):
+#       min/max:   Inclusive bounds; either may be left out.
+#       values:    List of matches.
+#       present:   true passes anyone with any value.
 #
 #   Current filter: Occode 12-13 (scholars in 1911 census).
 #   People with NaN/missing Occode are correctly excluded.
 eligibility:
   global_filters:
     - attribute: "Occode"
-      type: "categorical"
       values: [13]
 
 # --- ALLOCATION ---

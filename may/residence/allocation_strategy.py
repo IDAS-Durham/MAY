@@ -5,25 +5,161 @@ Executes both household and venue allocations in a single YAML-defined sequence.
 """
 
 import csv
-import os
 import logging
 import operator
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 from .venue_allocator import _allocate_to_venue_type
-from .household_distributor import HouseholdError
+from .household_distributor import HouseholdConfig, HouseholdError, parse_households
 from .composition_pattern import CompositionPattern
+from may.geography.geography import check_geo_level
+from may.preflight.config_reader import FAILED, wrong_type_message
+from may.preflight.config_stage import ConfigError, ConfigStage
 from may.utils import path_resolver as pr
-from may.utils.yaml_loader import load_yaml
 from may.utils import build_profile as bp
 
 logger = logging.getLogger("allocation_strategy")
+
+
+STEP_TYPES = (
+    "household",
+    "venue",
+    "household_excess",
+    "household_overflow",
+    "household_promotion",
+)
+
+
+class ResidenceConfigError(ConfigError, HouseholdError):
+    """The residence step's `households` block or strategy YAML has problems."""
+
+
+@dataclass(frozen=True)
+class ParsedStrategy:
+    """A checked allocation-strategy YAML: the path it was found at and its mapping."""
+
+    path: str
+    config: Dict
+
+
+@dataclass(frozen=True)
+class ParsedResidence:
+    """What the residence step builds from: the `households` block and the strategy."""
+
+    households: HouseholdConfig
+    strategy: ParsedStrategy
+
+
+class AllocationStrategy(ConfigStage):
+    """The `residence_allocation` timeline step: the world config's `households` block
+    and one allocation-strategy YAML.
+
+    The strategy file is relative to the file naming it; there is no default path. A `households` problem skips the strategy, whose lookup needs it."""
+
+    display_name = "Residence"
+    config_error = ResidenceConfigError
+    config_is_file = True
+    opens_own_config_file = True
+
+    def __init__(self, parsed_residence: ParsedResidence):
+        self.parsed_residence = parsed_residence
+
+    @classmethod
+    def parse(cls, reader, context):
+        """`ParsedResidence`; `None` with problems when either part fails."""
+        households_reader = reader.root_reader("households", context.world_config.get("households", {}))
+        if households_reader.failed:
+            return None
+        households = parse_households(households_reader, context)
+        if households is FAILED:
+            return None
+        strategy_reader = reader.root_config_file(reader.key_path, reader.value(), give="a path to a YAML file")
+        if strategy_reader.failed:
+            return None
+        return ParsedResidence(households, parse_strategy(strategy_reader, context))
+
+    @classmethod
+    def build(cls, parsed, **live):
+        return cls(parsed)
+
+    def allocate(self, world):
+        """Set up households and run this strategy; attributes assigned by earlier
+        steps are visible to it."""
+        # Imported here: may.world imports this module.
+        from may.world import setup_households
+
+        world.household_distributor = setup_households(
+            world.geography, world.population, world.venues, self.parsed_residence
+        )
+
+
+def parse_strategy(reader, context) -> ParsedStrategy:
+    """The strategy YAML at `reader`, a file reader. Checks need no household data: the
+    vocabulary-dependent pattern checks run when the strategy executes. The mixture file
+    is checked to exist, never opened."""
+    _check_strategy(reader, context)
+    return ParsedStrategy(reader.found_path, reader.value())
+
+
+def _check_strategy(reader, context):
+    """A disabled strategy is never run, so its steps and mixture are not checked."""
+    if not reader.value("enabled", True):
+        return
+    steps = reader.value("steps")
+    if not steps:
+        reader.warning("no allocation steps; nothing will be allocated", at="steps")
+        steps = []
+    elif not isinstance(steps, list):
+        reader.problem(wrong_type_message("a list", steps), at="steps")
+        return
+    for position, step in enumerate(steps, start=1):
+        step_key = f"steps[{position}]"
+        if not isinstance(step, dict):
+            reader.problem(wrong_type_message("a mapping", step), at=step_key)
+            continue
+        if step.get("type") not in STEP_TYPES:
+            reader.problem(
+                f"unknown step type {step.get('type')!r}; expected one of {list(STEP_TYPES)}",
+                at=f"{step_key}.type",
+            )
+    _check_mixture(reader, steps, context)
+
+
+def _check_mixture(reader, steps, context):
+    interpretation_steps = [
+        step.get("name", "household") for step in steps
+        if isinstance(step, dict) and step.get("type") == "household"
+        and step.get("interpretation") is not None
+    ]
+    if reader.value("mixture") is None:
+        if interpretation_steps:
+            reader.problem((
+                f"not set; step(s) {interpretation_steps} use 'interpretation', "
+                "which needs a 'mixture:' block declaring the shares file"
+            ), at="mixture")
+        return
+    mixture = reader.section("mixture")
+    if mixture.failed:
+        return
+    if check_geo_level(mixture, "geo_level", context) is None:
+        mixture.problem("not set; give a geo level name", at="geo_level")
+    # Relative to the strategy file; written back found, for the build.
+    path = mixture.path("file", give="the mixture shares CSV")
+    if path is FAILED:
+        return
+    try:
+        pr.check_data_files([path])
+    except pr.DataFileNotFoundError as error:
+        mixture.problem(str(error), at="file")
+        return
+    mixture.value()["file"] = path
 
 
 def execute_allocation_strategy(
     population,
     venues,
     household_distributor,
-    strategy_file: str = "data/households/allocation_strategy.yaml",
+    parsed_strategy: ParsedStrategy,
 ):
     """
     Execute a unified allocation strategy from YAML configuration.
@@ -35,25 +171,17 @@ def execute_allocation_strategy(
         population: PopulationManager
         venues: VenueManager
         household_distributor: HouseholdDistributor
-        strategy_file (str, optional): Path to YAML strategy file (relative or absolute). Default is "data/households/allocation_strategy.yaml".
+        parsed_strategy: The strategy the residence step parsed; no file is read.
 
     Returns:
         dict: Complete statistics for all steps
-
     """
     logger.info("=" * 60)
     logger.info("Executing Unified Allocation Strategy")
     logger.info("=" * 60)
 
-    # Resolve template variables, then fall back to data/ prefix for bare relative paths
-    strategy_file = pr.resolve(strategy_file)
-    if not os.path.isabs(strategy_file):
-        if not os.path.exists(strategy_file):
-            strategy_file = f"data/{strategy_file}"
-
-    # Load strategy configuration
-    logger.info(f"Loading allocation strategy from {strategy_file}")
-    strategy = load_yaml(strategy_file)
+    logger.info(f"Running allocation strategy from {parsed_strategy.path}")
+    strategy = parsed_strategy.config
 
     # Check if enabled
     if not strategy.get("enabled", True):
@@ -61,11 +189,12 @@ def execute_allocation_strategy(
         return {}
 
     # Get steps
-    steps = strategy.get("steps", [])
+    steps = strategy.get("steps") or []
     if not steps:
         logger.warning("No allocation steps defined in strategy")
         return {}
 
+    _validate_step_types(steps)
     _resolve_pattern_selectors(
         steps,
         household_distributor.household_pattern_vocabulary,
@@ -84,18 +213,6 @@ def execute_allocation_strategy(
     for step_config in steps:
         step_type = step_config.get("type")
         step_name = step_config.get("name", f"Step {step_number}")
-
-        if step_type not in [
-            "household",
-            "venue",
-            "household_excess",
-            "household_overflow",
-            "household_promotion",
-        ]:
-            logger.warning(
-                f"Unknown step type '{step_type}' for step '{step_name}', skipping"
-            )
-            continue
 
         logger.info("=" * 60)
         logger.info(f"Step {step_number}: {step_name} ({step_type})")
@@ -361,9 +478,7 @@ def _setup_structure_mixture(
         household_distributor.structure_mixture = None
         return
 
-    path = pr.resolve(mixture_cfg.get("file", ""))
-    if not path or not os.path.exists(path):
-        raise HouseholdError(f"mixture.file not found: {path!r}")
+    path = mixture_cfg["file"]
     geo_level = mixture_cfg.get("geo_level")
     if geo_level not in household_distributor.geography.levels:
         raise HouseholdError(
@@ -427,6 +542,22 @@ def _setup_structure_mixture(
         f"Structure mixture loaded: {len(interps_by_pattern)} patterns x "
         f"{len({g for g, _ in shares})} geo units at {geo_level}"
     )
+
+
+def _validate_step_types(steps: List[Dict]) -> None:
+    """Fail loud on a step type the executor cannot run, before any step runs.
+
+    Preflight rejects these, but a strategy built by hand skips preflight.
+    """
+    unknown = {
+        step.get("name", f"Step {position}"): step.get("type")
+        for position, step in enumerate(steps, start=1)
+        if step.get("type") not in STEP_TYPES
+    }
+    if unknown:
+        raise HouseholdError(
+            f"unknown allocation step type(s) {unknown}; expected one of {list(STEP_TYPES)}"
+        )
 
 
 def _validate_step_patterns(steps: List[Dict], vocabulary: set) -> None:

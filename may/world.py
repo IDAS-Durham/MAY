@@ -7,7 +7,7 @@ This module also contains setup functions for orchestrating world creation.
 
 import logging
 from typing import Optional, Set
-from may.residence.household_distributor import HouseholdDistributor, HouseholdError
+from may.residence.household_distributor import HouseholdDistributor
 from may.residence.allocation_strategy import execute_allocation_strategy
 from may.utils import path_resolver as pr
 
@@ -177,7 +177,7 @@ class World:
 
         return stats
 
-    def assign_attributes(self, config_path: str, geo_units: Optional[Set[str]] = None):
+    def assign_attributes(self, attribute_config, geo_units: Optional[Set[str]] = None):
         """
         Assign attributes to all people in the world.
 
@@ -185,7 +185,7 @@ class World:
         (e.g., ethnicity) to all people based on YAML configuration.
 
         Args:
-            config_path: Path to attribute assignment YAML config file
+            attribute_config: The built `AttributeAssignmentConfig`
             geo_units: Optional set of geo unit codes to preload data for
 
         Returns:
@@ -225,34 +225,33 @@ class World:
         # Run attribute assignment
         stats = assign_attributes(
             venue_manager=self.venues,
-            config_path=config_path,
+            people=self.population.get_all_people(),
+            config=attribute_config,
             geo_units=geo_units,
             geo_units_by_level=geo_units_by_level,
         )
 
         return stats
 
-    def export_to_hdf5(self, output_file, config_file):
+    def export_to_hdf5(self, output_file, schema):
         """
         Export world state to HDF5 file for C++ simulation.
 
         This method serializes the complete world state (geography, population,
         venues, and relationships) to an HDF5 file that can be efficiently loaded
-        by the C++ simulation engine.
-
-        The serialization configuration (config_file) determines which extra
-        properties are included in the export. It is required: there is no
-        scenario-generic default schema.
+        by the C++ simulation engine. The parsed schema determines which extra
+        properties are included.
 
         Args:
             output_file: Path to output HDF5 file
-            config_file: Path to serialization YAML config (required)
+            schema: Parsed serialisation schema (`SerialisationConfig`)
 
         Returns:
             dict: Export statistics (num_people, num_venues, etc.)
 
         Example:
-            >>> world.export_to_hdf5("world_state.h5", "configs/2021/serialization_config.yaml")
+            >>> schema = SerialisationConfig.from_file("configs/2021/serialization_config.yaml")
+            >>> world.export_to_hdf5("world_state.h5", schema)
         """
         from may.serialization import WorldSerializer
 
@@ -261,7 +260,7 @@ class World:
         logger.info("EXPORTING WORLD TO HDF5")
         logger.info("=" * 60)
 
-        serializer = WorldSerializer(config_file=pr.resolve(config_file))
+        serializer = WorldSerializer(schema)
         stats = serializer.export(self, output_file)
 
         logger.info("")
@@ -271,81 +270,33 @@ class World:
         return stats
 
 
-def setup_households(geo, population, venues, config, strategy_file=None):
+def setup_households(geo, population, venues, parsed_residence):
     """
-    Setup and distribute households based on configuration.
-
-    This orchestration function:
-    - Creates a HouseholdDistributor
-    - Loads household data
-    - Executes allocation strategy
-    - Exports venue allocations
+    Build the household distributor, load household data and run the allocation strategy.
 
     Args:
         geo: Geography object
         population: PopulationManager object
         venues: VenueManager object
-        config: Configuration dictionary
-        strategy_file: Path to the allocation-strategy YAML to execute. This is
-            the `config:` of the timeline's `residence_allocation` step, the
-            single source of truth for which strategy runs and where it runs in
-            the timeline. When ``None`` (e.g. a direct programmatic caller),
-            falls back to ``config["households"]["strategy_file"]``.
+        parsed_residence: The residence step's `ParsedResidence`: the checked
+            `households` block and strategy. No config is read here.
 
     Returns:
         HouseholdDistributor object with allocated households
     """
     logger.info("")
     logger.info("Distributing households...")
-    household_config = config.get("households", {})
+    household_config = parsed_residence.households
+    logger.info(f"Loading household configuration from {household_config.config_path}")
+    household_distributor = HouseholdDistributor(geo, population, venues, household_config)
 
-    # Defaulting these pointed every scenario at one scenario's layout, and the
-    # loader then reported a missing file the config never named. The defect is
-    # the absent key, so say that instead.
-    missing = [
-        k
-        for k in ("data_dir", "config_file", "data_file")
-        if not household_config.get(k)
-    ]
-    if missing:
-        raise HouseholdError(
-            f"households: block is missing {missing}. Each must name a path; the "
-            f"engine does not guess one."
-        )
-
-    household_distributor = HouseholdDistributor(
-        geography=geo,
-        population=population,
-        venue_manager=venues,
-        data_dir=pr.resolve(household_config["data_dir"]),
-        config_file=pr.resolve(household_config["config_file"]),
-        rules_file=(
-            pr.resolve(household_config.get("rules_file"))
-            if household_config.get("rules_file")
-            else None
-        ),
-    )
-
-    # Load household data. data_file may be a single file or a list of files
-    # to stack; column_policy: union_zero_fill lets sources with different
-    # composition vocabularies combine (absent pattern = zero households).
-    household_data_file = household_config["data_file"]
+    # data_file may be a single file or a list of files to stack; column_policy:
+    # union_zero_fill lets sources with different composition vocabularies
+    # combine (absent pattern = zero households).
     household_distributor.load_household_data(
-        household_data_file,
-        column_policy=household_config.get("column_policy", "strict"),
+        household_config.data_file, column_policy=household_config.column_policy
     )
-
-    # Distribute households and venues based on configuration mode.
-    # The strategy file comes from the residence_allocation timeline step;
-    # fall back to the households block only for direct programmatic callers.
-    if strategy_file is None and household_config.get("strategy_file"):
-        strategy_file = pr.resolve(household_config.get("strategy_file"))
-
-    if strategy_file:
-        # Mode 1: Unified strategy (households + venues in order)
-        logger.info(f"Using unified allocation strategy from {strategy_file}")
-        execute_allocation_strategy(
-            population, venues, household_distributor, strategy_file
-        )
-
+    execute_allocation_strategy(
+        population, venues, household_distributor, parsed_residence.strategy
+    )
     return household_distributor

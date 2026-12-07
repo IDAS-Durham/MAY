@@ -14,10 +14,7 @@ The system is fully generic and works with:
 Everything is configurable and pattern-based.
 """
 
-import os
 import logging
-from may.utils import path_resolver as pr
-from may.utils.yaml_loader import load_yaml
 import numpy as np
 from operator import attrgetter
 from collections import defaultdict
@@ -27,7 +24,7 @@ from dataclasses import dataclass
 
 from may.population.person import Person
 from may.utils.attribute_access import get_attribute
-from may.utils.stacked_input import as_path_list, load_stacked_csv
+from may.utils.stacked_input import load_stacked_csv
 
 logger = logging.getLogger("relationship_rules")
 
@@ -62,7 +59,7 @@ class RelationshipRulesValidator:
     def __init__(
         self,
         categories: List,
-        config_file: str = "data/households/relationship_rules.yaml",
+        config: Optional[Dict] = None,
         geography=None,
     ):
         """
@@ -70,7 +67,8 @@ class RelationshipRulesValidator:
 
         Args:
             categories: List of Category objects from household config
-            config_file: Path to relationship rules YAML configuration
+            config: The parsed relationship rules mapping (same-category `csv_path`
+                lists absolute); None disables the rules. Reads no rules file.
             geography: Optional Geography object (needed for per-MSOA same_category lookups)
         """
         self.categories = categories
@@ -88,11 +86,10 @@ class RelationshipRulesValidator:
         # Schema: {attribute_name: {"geo_level": <str>, "by_code": {area_code: prob}}}
         self._same_category_sources: Dict[str, Dict] = {}
 
-        if os.path.exists(config_file):
-            self._load_config(config_file)
-        else:
-            logger.warning(f"Relationship rules config not found: {config_file}")
+        if config is None:
             logger.warning("Relationship rules disabled")
+        else:
+            self._load_config(config)
 
         # Statistics tracking
         self.stats = {
@@ -118,17 +115,8 @@ class RelationshipRulesValidator:
             "same_category_lookup": {},
         }
 
-    def _load_config(self, config_file: str):
-        """Load configuration from YAML file."""
-        config = load_yaml(config_file)
-
-        # An empty YAML body parses to None. Treat it the same as a missing
-        # file: leave the validator disabled with no rules.
-        if config is None:
-            logger.warning(f"Empty relationship rules config: {config_file}")
-            logger.warning("Relationship rules disabled")
-            return
-
+    def _load_config(self, config: Dict):
+        """Read the parsed rules mapping."""
         self.enabled = config.get("enabled", False)
         self.selection_strategy = config.get("selection_strategy", {})
         self.track_statistics = config.get("track_statistics", False)
@@ -207,24 +195,8 @@ class RelationshipRulesValidator:
         if not attribute:
             logger.warning("same_category_source missing required 'attribute'; skipped")
             return
-        spec = source.get("csv_path")
-        paths = (
-            [
-                pr.resolve(p)
-                for p in as_path_list(
-                    spec, f"same_category_source[{attribute}].csv_path"
-                )
-            ]
-            if spec
-            else []
-        )
-        absent = [p for p in paths if not os.path.exists(p)]
-        if not paths or absent:
-            logger.warning(
-                f"same_category_source[{attribute}] csv_path missing or not found: "
-                f"{absent or spec}; skipped"
-            )
-            return
+        # Preflight found each path and wrote back the absolute list.
+        paths = source["csv_path"]
 
         geo_code_column = source.get("geo_code_column", "geo_unit")
         geo_level = source.get("geo_level")

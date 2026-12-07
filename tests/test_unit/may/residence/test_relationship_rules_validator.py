@@ -2,6 +2,7 @@ import pytest
 import numpy as np
 from dataclasses import dataclass, field
 from may.residence.relationship_rules import RelationshipRulesValidator
+from may.utils.yaml_loader import load_yaml
 
 @dataclass
 class MockPerson:
@@ -598,4 +599,4 @@ rules:
           difference_reference: {value: male}
 """)
     with pytest.raises(ValueError, match="difference_reference"):
-        RelationshipRulesValidator(categories=[], config_file=str(bad))
+        RelationshipRulesValidator(categories=[], config=load_yaml(str(bad)))

@@ -1,11 +1,13 @@
 import pytest
 import numpy as np
+from tests.test_unit.may.config_contexts import geography_context
 from may.geography import Geography
 from may.population.population import PopulationManager
 from may.geography.venue_manager import VenueManager
 from may.residence.household_distributor import HouseholdDistributor
 from may.residence.composition_pattern import CompositionPattern
 from may.residence.allocation_strategy import execute_allocation_strategy
+from tests.test_unit.may.residence.household_checks import build_household_distributor, parsed_strategy
 
 
 # Fixtures
@@ -22,8 +24,11 @@ def geography():
 
 @pytest.fixture
 def venue_manager(geography):
-    vm = VenueManager(geography, data_dir=f"{STRESS_DATA}/venues")
-    vm.load_from_yaml_config("test_venues_config.yaml")
+    vm = VenueManager.from_config(
+        {"data_dir": f"{STRESS_DATA}/venues", "config_file": f"{STRESS_DATA}/venues/test_venues_config.yaml"},
+        geography_context(levels=geography.levels),
+        geography=geography,
+    )
     return vm
 
 
@@ -39,13 +44,16 @@ def population_manager(geography):
 
 @pytest.fixture
 def hd(geography, population_manager, venue_manager):
-    distributor = HouseholdDistributor(
+    distributor = build_household_distributor(
+        {
+            "data_dir": f"{STRESS_DATA}/households",
+            "config_file": f"{STRESS_DATA}/households/test_households_config.yaml",
+            "data_file": "households.csv",
+            "rules_file": f"{STRESS_DATA}/households/relationship_rules.yaml",
+        },
         geography=geography,
         population=population_manager,
         venue_manager=venue_manager,
-        data_dir=f"{STRESS_DATA}/households",
-        config_file="test_households_config.yaml",
-        rules_file="relationship_rules.yaml"
     )
     distributor.load_household_data("households.csv")
     return distributor
@@ -937,7 +945,7 @@ class TestPoolManagement:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         all_hh = venue_manager.get_venues_by_type("household")
@@ -962,7 +970,7 @@ class TestPoolManagement:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         total_in_households = count_all_people_in_households(hd)
@@ -991,7 +999,7 @@ class TestFullPipelineIntegration:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         assert stats is not None
@@ -1005,7 +1013,7 @@ class TestFullPipelineIntegration:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         expected = {
@@ -1037,7 +1045,7 @@ class TestFullPipelineIntegration:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         allocated = len(hd.allocated_people)
@@ -1058,7 +1066,7 @@ class TestFullPipelineIntegration:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         all_hh = venue_manager.get_venues_by_type("household")
@@ -1075,7 +1083,7 @@ class TestFullPipelineIntegration:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         for sgu in ["SGU_S1", "SGU_S2", "SGU_S3"]:
@@ -1095,7 +1103,7 @@ class TestFullPipelineIntegration:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         family_step = stats["Two-Adult Families with Children"]
@@ -1121,7 +1129,7 @@ class TestFullPipelineIntegration:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         for sgu in ["SGU_S1", "SGU_S2"]:
@@ -1151,7 +1159,7 @@ class TestFullPipelineIntegration:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         sgu_s2_hh = get_households_by_geo_unit(hd, "SGU_S2")
@@ -1176,7 +1184,7 @@ class TestFullPipelineIntegration:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         sgu_s3_hh = get_households_by_geo_unit(hd, "SGU_S3")
@@ -1214,7 +1222,7 @@ class TestFullPipelineIntegration:
             population=population_manager,
             venues=venue_manager,
             household_distributor=hd,
-            strategy_file=f"{STRESS_DATA}/households/test_allocation_strategy.yaml",
+            parsed_strategy=parsed_strategy(f"{STRESS_DATA}/households/test_allocation_strategy.yaml"),
         )
 
         all_hh = venue_manager.get_venues_by_type("household")
